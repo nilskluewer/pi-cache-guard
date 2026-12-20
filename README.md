@@ -1,6 +1,6 @@
 # @nilskluewer/pi-cache-guard
 
-A Pi extension with a prompt-cache countdown and cost warnings. It uses Pi's declared cache lifetime as the countdown baseline and keeps API-reported hits and misses as separate local evidence. Without a declaration for the active retention tier, it uses route-specific starting values and passive learning.
+Track estimated prompt cache expiry and get cache-miss cost warnings in the Pi coding agent. The countdown starts from Pi's declared cache lifetime, with API-reported hits and misses tracked separately. If the provider doesn't declare a lifetime for the active retention tier, the extension uses route-specific estimates.
 
 ![Pi Cache Guard countdown timer with progress bar](./assets/cache-guard-preview.png)
 

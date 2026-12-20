@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.4]
+
+- Clarified the prompt cache and cache-miss cost features in the package description and README.
 ## [0.6.1] - 2026-10-31
 
 ### Changed

@@ -1,7 +1,7 @@
 {
   "name": "@nilskluewer/pi-cache-guard",
-  "version": "0.6.3",
-  "description": "Pi extension with a prompt-cache countdown and cost warnings. Dynamically adjusts cache estimates from API-reported hits and misses. With contributions from @paulrohde675.",
+  "version": "0.6.4",
+  "description": "Prompt cache countdown and cache-miss cost warnings for the Pi coding agent, with estimates informed by reported cache hits and misses.",
   "type": "module",
   "keywords": [
     "pi-package",
@@ -11,7 +11,9 @@
     "prompt-cache",
     "cache",
     "cost",
-    "anthropic"
+    "anthropic",
+    "cache-expiry",
+    "cache-miss"
   ],
   "author": {
     "name": "Nils Klüwer",
