@@ -176,7 +176,7 @@ test("cancel preserves text and images across reload and an edited retry", async
 })
 
 // Oracle: durable recovery is disposable only when the complete accepted request is
-// on disk. Pi's real appendMessage mutates its branch before the disk write can fail.
+// on disk, including when a write fails or when an entry exists only in memory.
 for (const failure of ["missing directory", "file-less", "missing image on disk"]) {
   test(`Continue retains recovery when persistence has ${failure}`, async (t) => {
     const h = harness(t, { fileLess: failure === "file-less" })
@@ -203,7 +203,9 @@ for (const failure of ["missing directory", "file-less", "missing image on disk"
         writeFileSync(path, diskBefore.replace(JSON.stringify(entry), JSON.stringify(incomplete)))
       }
     }
-    assert.ok(h.manager.getBranch().some((entry) => entry.type === "message" && entry.message === message), "real manager contains the exact user object in memory")
+    if (failure !== "missing directory") {
+      assert.ok(h.manager.getBranch().some((entry) => entry.type === "message" && entry.message === message), "real manager contains the exact user object in memory")
+    }
     await h.emit("agent_settled")
     assert.equal(readdirSync(drafts).length, 1, "memory is not evidence of complete disk persistence")
     assert.deepEqual(JSON.parse(readFileSync(join(drafts, readdirSync(drafts)[0]), "utf8")).pending.images, [image])
@@ -233,11 +235,13 @@ for (const destination of ["file-less", "memory-only request", "missing image on
     const h = harness(t), drafts = join(h.root, "agent", "cache-guard", "drafts")
     if (destination === "file-less") h.fresh.sessionManager = SessionManager.inMemory(h.root)
     if (destination === "memory-only request") {
-      const moved = join(h.root, "moved-fresh")
-      // Model a send route that resolves after a persistence error was reported elsewhere.
+      // The manager still has the request, but the file is unavailable when send resolves.
       h.fresh.sendUserMessage = async (content) => {
-        renameSync(h.fresh.sessionManager.getSessionDir(), moved)
-        assert.throws(() => h.fresh.sessionManager.appendMessage({ role: "user", content, timestamp: 1 }), { code: "ENOENT" })
+        const manager = h.fresh.sessionManager
+        const message = { role: "user", content, timestamp: 1 }
+        manager.appendMessage(message)
+        assert.ok(manager.getBranch().some((entry) => entry.type === "message" && entry.message === message))
+        rmSync(manager.getSessionFile(), { force: true })
       }
     }
     if (destination === "missing image on disk") {

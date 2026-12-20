@@ -234,7 +234,11 @@ for (const mode of ["shell", "codemode", "nested write", "output-only", "TMPDIR"
     if (mode === "shell") await h.tool("bash", { command: `printf '# Handoff' > '${path}'` }, () => writeFileSync(path, body))
     else if (mode === "codemode") await h.tool("codemode", { code: `await tools.write({path: ${JSON.stringify(path)}, content: '# Handoff'})` }, () => writeFileSync(path, body))
     else if (mode === "nested write") await h.tool("write", { path }, () => writeFileSync(path, body), { parentToolCallId: "codemode-parent" })
-    else if (mode === "output-only") await h.tool("codemode", { code: "text(await createHandoff())" }, () => writeFileSync(path, body), { content: [{ type: "text", text: path }] })
+    else if (mode === "output-only") {
+      // Filesystem birth times can lag the wall clock by a scheduler tick.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      await h.tool("codemode", { code: "text(await createHandoff())" }, () => writeFileSync(path, body), { content: [{ type: "text", text: path }] })
+    }
     else await h.tool("bash", { command: 'cat > "$TMPDIR/handoff with spaces.md"' }, () => writeFileSync(path, body))
     await h.finish()
     assert.equal(h.service.getState(h.ctx).status, "ready")
