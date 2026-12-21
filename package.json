@@ -1,6 +1,6 @@
 {
   "name": "@nilskluewer/pi-cache-guard",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Prompt cache countdown and cache-miss cost warnings for the Pi coding agent, with estimates informed by reported cache hits and misses.",
   "type": "module",
   "keywords": [
@@ -23,6 +23,10 @@
     {
       "name": "paulrohde675",
       "url": "https://github.com/paulrohde675"
+    },
+    {
+      "name": "Garrick Aden-Buie",
+      "url": "https://github.com/gadenbuie"
     }
   ],
   "license": "MIT",
@@ -45,7 +49,7 @@
     "extensions": [
       "./extensions/cache-guard.ts"
     ],
-    "image": "https://cdn.jsdelivr.net/npm/@nilskluewer/pi-cache-guard@0.6.1/assets/cache-guard-preview.png"
+    "image": "https://cdn.jsdelivr.net/npm/@nilskluewer/pi-cache-guard@0.6.5/assets/cache-guard-preview.png"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

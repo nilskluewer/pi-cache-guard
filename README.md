@@ -292,6 +292,10 @@ Thanks to [@paulrohde675](https://github.com/paulrohde675) for contributing to t
 
 See [PATCH_NOTES.md](./PATCH_NOTES.md) for the full release history.
 
+### `0.6.5` (2026-12-21)
+
+- **Fixed**: The status widget no longer crashes Pi when you reload, start a new session, resume, or fork. Thanks to [@gadenbuie](https://github.com/gadenbuie) for [#2](https://github.com/nilskluewer/pi-cache-guard/pull/2).
+
 ### `0.6.1` (2026-10-31)
 
 - **Changed**: The countdown uses Pi's declared `promptCache` lifetime as its baseline. Automatic handoff pauses while Pi's native idle cache warming is on. Settings and data are grouped under `<agentDir>/cache-guard/`.
