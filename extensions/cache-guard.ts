@@ -20,6 +20,7 @@ import {
 
 import { createHandoffService, type HandoffOptions } from "./handoff.ts"
 import { createHandoffChooser } from "./handoff-choice.ts"
+import { registerTransferFeature } from "./transfer-session.ts"
 import { CacheLearner } from "./cache-learning.ts"
 import { cacheLifetime, handoffPauseReason, nativeWarmingMode } from "./cache-policy.ts"
 import { collectCacheHistory, formatCacheHistoryReport } from "./cache-history.ts"
@@ -129,6 +130,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
   const handoffPause = () => handoffPauseReason(nativeWarmingMode(agentDir, pi.getSettings?.() ?? {}))
   const handoff = createHandoffService(pi, { ...options.handoff, agentDir })
   const chooser = createHandoffChooser(pi, handoff, agentDir)
+  const transfer = registerTransferFeature(pi, { agentDir })
   let timer: ReturnType<typeof setInterval> | undefined
   let current: ExtensionContext | undefined
   let placement = loadSettings(settingsPath).placement ?? DEFAULT_PLACEMENT
@@ -616,6 +618,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
 
     const saved = chooser.offer(ctx)
     const send = `Continue with ${model.name} · estimated prompt/cache cost ~${formatUsd(cost)} (${model.provider}/${model.id})`
+    const transferChoice = transfer.canTransfer(ctx) ? "Transfer to new session · $0 old-session cost" : undefined
     const alternatives = new Map(
       scopedModelOptions(ctx.scopedModels.map((entry) => entry.model), tokens, retention)
         // The current model is already represented by Continue; never list it twice.
@@ -632,7 +635,13 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
       // Pi's standard selector has no disabled-row API. Keep unavailable models
       // visible, explain a blocked selection, and reopen without consuming input.
       while (true) {
-        choice = await ctx.ui.select(title, [...(saved ? [saved.label] : []), send, ...alternatives.keys(), cancel])
+        choice = await ctx.ui.select(title, [
+          ...(saved ? [saved.label] : []),
+          send,
+          ...(transferChoice ? [transferChoice] : []),
+          ...alternatives.keys(),
+          cancel,
+        ])
         const unavailable = choice ? alternatives.get(choice)?.unavailable : undefined
         if (!unavailable) break
         ctx.ui.notify(`Cannot switch: ${unavailable}. Choose another option.`, "warning")
@@ -644,6 +653,10 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     if (choice === send) return proceed()
     if (saved && choice === saved.label) {
       chooser.replace(ctx, pending, saved.artifact)
+      return { action: "handled" as const }
+    }
+    if (transferChoice && choice === transferChoice) {
+      chooser.transfer(ctx, pending)
       return { action: "handled" as const }
     }
 

@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
+### Added
+
+- Added `/transfer-session [optional focus]` to start a fresh linked session without prompting the stale session again (`$0` old-session LLM spend).
+- Added a pure-Node deterministic session extractor (`extensions/session-extract.ts`) that reconstructs the active `parentId` branch (skipping abandoned forks), walks chained `parentSession` and Turn-0 session references up to 5 hops to keep the root North Star, preserves `compaction` and `branch_summary` entries, attributes terminal aborts/errors accurately, builds an artifact and verification ledger (modified files, skills, external MR/PR/issue/Confluence URLs, git branches, recent test/build/git runs), redacts secrets/tokens/base64 blobs, and saves durable redacted packets under `<agentDir>/cache-guard/transfers/`.
+- Added a collapsible TUI message renderer for `cache-guard.transfer-context` and a standalone entrypoint (`extensions/transfer-session.ts`).
+- Added **Transfer to new session · $0 old-session cost** to the cold-cache warning dialog, carrying over pending text, prompt templates/skills, and image attachments with full draft recovery and rollback safety.
+
+### Fixed
+
+- Pi processes that start at the same time, such as parallel subagents, wait up to five seconds for `cache-guard/.migration.lock` instead of failing with `EEXIST`, without removing another process's lock.
+- Tolerated coarse filesystem birth-time clocks when verifying output-only handoff artifacts.
+
 ## [0.6.5] - 2026-12-21
 
 ### Fixed

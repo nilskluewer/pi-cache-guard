@@ -65,12 +65,13 @@ cache-guard/
 ├─ observations.jsonl
 ├─ observations.jsonl.1
 ├─ handoffs/
+├─ transfers/
 └─ drafts/
 ```
 
 - `observations.jsonl` and `.jsonl.1`: bounded, rotated numeric observations and salted fingerprints.
 - `estimates.json`: private derived estimates and local fingerprint salt.
-- `handoffs/`: durable handoff documents. `drafts/`: pending requests and images retained for recovery. These are separate from prompt-free learning telemetry.
+- `handoffs/`: durable LLM-generated handoff documents. `transfers/`: deterministic, redacted session transfer packets created by `/transfer-session` or the cold-cache transfer choice. `drafts/`: pending requests and images retained for recovery. These are separate from prompt-free learning telemetry.
 
 Files use private permissions. No prompts, responses, credentials, account names, or workspace paths are logged. File/lock failures do not block a model request. Nothing is uploaded automatically. Learning starts a fresh comparison anchor after reload; derived estimates survive observation-log rotation without retaining live prompt contents.
 
@@ -82,7 +83,7 @@ Stop other Pi sessions before the first start with this version. Starting Pi wit
 
 The generic old `handoffs/` directory moves only if every entry matches Cache Guard's generated filename and metadata format. A compatibility link at the old location keeps absolute paths in saved sessions usable. Do not remove that link while old sessions still need it. Mixed or unrecognized directories stay untouched; their verified handoffs remain usable.
 
-Migration takes an exclusive `cache-guard/.migration.lock` and never overwrites an existing destination file or directory. If old settings or learning files conflict with current files, the current layout stays authoritative and the incoming legacy files are gathered into a private `cache-guard/legacy/import-*/` backup. Their original bytes and fingerprint salts are preserved; they are not merged into active learning data. Pi shows the backup location on interactive startup. This also handles prefixed files left inside `cache-guard/` by intermediate versions. Conflicting directories, unsafe files, or storage errors still stop Cache Guard with a clear extension-load error. Resolve the cause and restart Pi. Partial moves are safe to retry. If a crash leaves a migration lock or the old `cache-guard-observations.lock`, remove it only after confirming that all Pi processes using that agent directory are stopped. A running old version does not know the new layout and can recreate old files.
+Migration takes an exclusive `cache-guard/.migration.lock` and never overwrites an existing destination file or directory. If old settings or learning files conflict with current files, the current layout stays authoritative and the incoming legacy files are gathered into a private `cache-guard/legacy/import-*/` backup. Their original bytes and fingerprint salts are preserved; they are not merged into active learning data. Pi shows the backup location on interactive startup. This also handles prefixed files left inside `cache-guard/` by intermediate versions. Conflicting directories, unsafe files, or storage errors still stop Cache Guard with a clear extension-load error. Resolve the cause and restart Pi. Partial moves are safe to retry. When another Pi process holds the migration lock, startup waits up to five seconds for it. If a crash leaves a migration lock or the old `cache-guard-observations.lock`, remove it only after confirming that all Pi processes using that agent directory are stopped. A running old version does not know the new layout and can recreate old files.
 
 ## Install
 
@@ -228,6 +229,20 @@ Settings are saved in `~/.pi/agent/cache-guard/settings.json`.
 - Only interactive input is checked. Slash commands and `!` shell commands are ignored; prompt templates and skills are checked.
 - The dialog shows every model in the session's `/scoped-models`, in scope order, including equal-price, higher-price, and cross-provider models. The current model is represented by Continue. Each model shows its estimated cold prompt/cache cost. Models that cannot fit the context remain visible with `(context too large for model: …)`; selecting one explains the limit and reopens the dialog without switching or sending. There is no catalog fallback. The scoped thinking level is applied on switching. If no models are scoped, Continue and Cancel are offered, plus the saved-handoff choice when available.
 
+## Transfer to a fresh session (`/transfer-session`)
+
+When returning after a break or when the prompt cache has gone stale, `/transfer-session [optional focus]` starts a fresh linked session **without prompting the old session again** ($0 old-session LLM spend):
+
+```text
+/transfer-session                       extract active branch, verify live git/MR state, report a Continuation Brief
+/transfer-session check if MR !157 merged   verify live state and continue directly with the given focus
+```
+
+- **Deterministic extraction (no model call on the old session):** walks the active `parentId` branch (skipping abandoned forks), follows chained `parentSession` / Turn-0 session references up to 5 hops to keep the root North Star, preserves `compaction` and `branch_summary` entries, attributes terminal aborts/errors to the interrupted turn, redacts secrets/tokens/base64 blobs, and extracts an artifact ledger (modified files, skills used, external MR/PR/issue/Confluence URLs, git branches, recent test/build/git verifications).
+- **Live-state reconciliation:** injects the compact packet (`cache-guard.transfer-context`, collapsible in the TUI) along with the source session's `ID` and `File` path (for `pi-sessions` drill-down) and directs the fresh agent to run read-only live checks (`git`, MRs/PRs, CI, files) before mutating code.
+- **Cold-cache dialog integration:** whenever the cold-cache warning appears, **Transfer to new session · $0 old-session cost** is offered right below Continue, carrying over your pending prompt, templates/skills, and attached images with the same draft-recovery and rollback safety as saved handoffs.
+- **Standalone use:** load only `extensions/transfer-session.ts` directly (`pi -e ./extensions/transfer-session.ts` or as a single-file package entry in `settings.json`) if you want `/transfer-session` without the countdown or cold-cache guard.
+
 ## Continue with a saved handoff
 
 When automatic handoff has saved a verified document, the existing expensive cold-cache dialog also offers:
@@ -291,6 +306,11 @@ Thanks to [@paulrohde675](https://github.com/paulrohde675) for contributing to t
 ## Patch notes
 
 See [PATCH_NOTES.md](./PATCH_NOTES.md) for the full release history.
+
+### `0.7.0` (2026-12-21)
+
+- **Added**: `/transfer-session [optional focus]` and the cold-cache dialog **Transfer to new session · $0 old-session cost** choice, powered by a pure-Node deterministic active-branch & multi-hop lineage extractor (`extensions/session-extract.ts`, collapsible `cache-guard.transfer-context` renderer, standalone `extensions/transfer-session.ts` entrypoint, and private `<agentDir>/cache-guard/transfers/` packets).
+- **Fixed**: Parallel Pi startups wait up to five seconds for `cache-guard/.migration.lock` instead of failing with `EEXIST`.
 
 ### `0.6.5` (2026-12-21)
 

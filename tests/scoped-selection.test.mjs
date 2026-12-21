@@ -37,13 +37,14 @@ test("dialog reads live scope, never the catalog, and applies scoped thinking", 
   assert.deepEqual(await handlers.get("input")(input, ctx), { action: "continue" })
   assert.equal(chosen, cheap)
   assert.equal(thinking, "low")
-  assert.equal(options.length, 3)
-  assert.match(options[1], /other-provider\/scoped-cheap/)
+  assert.equal(options.length, 4)
+  assert.match(options[1], /^Transfer to new session/)
+  assert.match(options[2], /other-provider\/scoped-cheap/)
 
   // A changed scope is read on the next input, with no catalog fallback.
   ctx.scopedModels = []
   chosen = undefined
   assert.deepEqual(await handlers.get("input")(input, ctx), { action: "handled" })
-  assert.equal(options.length, 2)
+  assert.equal(options.length, 3)
   assert.equal(chosen, undefined)
 })

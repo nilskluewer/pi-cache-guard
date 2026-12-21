@@ -246,9 +246,10 @@ export function createHandoffService(pi: ExtensionAPI, options: HandoffOptions =
       try {
         const file = readMarkdown(path)
         // Named before execution: must have changed. Output-only fallback is limited to new files in the temp root.
-        // Birth time alone cannot distinguish a pre-existing file in the same clock millisecond.
+        // Birth time alone cannot distinguish a pre-existing file in the same clock millisecond, while
+        // coarse filesystem clocks (e.g. Linux CLOCK_REALTIME_COARSE) can trail Date.now() by a few ms.
         const newlyCreated = canonical(dirname(path)) === canonical(temp) && !active.existingTempNames.has(basename(path)) &&
-          file.birthtimeMs >= Date.parse(active.state.startedAt)
+          file.birthtimeMs + 20 >= Date.parse(active.state.startedAt)
         const changed = before.has(path) ? file.sha256 !== before.get(path) : newlyCreated
         if (changed) active.evidence.set(path, file.sha256)
       } catch { /* A path mention is not success. */ }

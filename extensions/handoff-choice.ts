@@ -4,10 +4,14 @@ import { join } from "node:path"
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type InputEvent, type SessionEntry } from "@earendil-works/pi-coding-agent"
 import type { HandoffArtifact, HandoffService } from "./handoff.ts"
 import { cacheGuardDir } from "./cache-storage.ts"
+import { prepareTransferPayload, TRANSFER_CONTEXT_TYPE } from "./transfer-session.ts"
 
 const BRIDGE = "cache-guard-resume"
 type Pending = Pick<InputEvent, "text" | "images">
 type Draft = { sessionId: string; pending: Pending | null }
+type Transition =
+  | { kind: "handoff"; sessionId: string; pending: Pending; artifact: HandoffArtifact }
+  | { kind: "transfer"; sessionId: string; pending: Pending }
 
 const meaningful = (entry: SessionEntry) =>
   entry.type === "message" ? entry.message.role !== "system" :
@@ -42,7 +46,7 @@ function persisted(ctx: ExtensionContext, entries: SessionEntry[]): boolean {
 
 /** The command bridge is the only session-replacement boundary. Never retain a command context. */
 export function createHandoffChooser(pi: ExtensionAPI, handoff: HandoffService, agentDir = getAgentDir()) {
-  const transitions = new Map<string, { sessionId: string; pending: Pending; artifact: HandoffArtifact }>()
+  const transitions = new Map<string, Transition>()
   const memoryDrafts = new Map<string, Pending>()
   const draftsDir = join(cacheGuardDir(agentDir), "drafts")
   const draftPath = (sessionId: string) => join(draftsDir, createHash("sha256").update(sessionId).digest("hex") + ".json")
@@ -134,7 +138,7 @@ export function createHandoffChooser(pi: ExtensionAPI, handoff: HandoffService, 
       const transition = transitions.get(token)
       transitions.delete(token) // Consume before any await: duplicate invocation cannot send twice.
       if (!transition) return
-      const { pending, artifact, sessionId } = transition
+      const { pending, sessionId } = transition
       if (ctx.sessionManager.getSessionId() !== sessionId) {
         ctx.ui.notify("The source session changed. The pending request remains saved in that session.", "warning")
         return
@@ -142,10 +146,28 @@ export function createHandoffChooser(pi: ExtensionAPI, handoff: HandoffService, 
       let replaced = false
       try {
         if (!ctx.isIdle() || ctx.hasPendingMessages()) throw new Error("Session is busy")
-        const verified = available(ctx)
-        if (!verified || verified.path !== artifact.path || verified.sha256 !== artifact.sha256) throw new Error("Saved handoff is no longer available")
-        const body = readFileSync(verified.path, "utf8")
-        if (createHash("sha256").update(body).digest("hex") !== verified.sha256) throw new Error("Saved handoff changed")
+        let customType: string
+        let body: string
+        let details: unknown
+        let fallbackHeading: string
+        let saveWarning: string | undefined
+        if (transition.kind === "handoff") {
+          const verified = available(ctx)
+          if (!verified || verified.path !== transition.artifact.path || verified.sha256 !== transition.artifact.sha256) {
+            throw new Error("Saved handoff is no longer available")
+          }
+          body = readFileSync(verified.path, "utf8")
+          if (createHash("sha256").update(body).digest("hex") !== verified.sha256) throw new Error("Saved handoff changed")
+          customType = "cache-guard.handoff-context"
+          fallbackHeading = "Saved handoff"
+        } else {
+          const payload = prepareTransferPayload(ctx, { agentDir })
+          customType = TRANSFER_CONTEXT_TYPE
+          body = payload.contextContent
+          details = payload.details
+          fallbackHeading = "Transfer context"
+          saveWarning = payload.saveWarning
+        }
         // All source-session data is captured before replacement invalidates ctx and pi.
         const parentSession = ctx.sessionManager.getSessionFile()
         const content = [{ type: "text" as const, text: pending.text }, ...(pending.images ?? [])]
@@ -153,9 +175,13 @@ export function createHandoffChooser(pi: ExtensionAPI, handoff: HandoffService, 
           parentSession,
           withSession: async (fresh) => {
             replaced = true
+            if (saveWarning) fresh.ui.notify(saveWarning, "warning")
             const before = new Set(fresh.sessionManager.getBranch().map((entry) => entry.id))
             try {
-              await fresh.sendMessage({ customType: "cache-guard.handoff-context", content: body, display: true }, { triggerTurn: false })
+              await fresh.sendMessage(
+                { customType, content: body, display: true, ...(details !== undefined ? { details } : {}) },
+                { triggerTurn: false },
+              )
               // Expand the pending request on its own, so skill/template commands retain their meaning.
               await fresh.sendUserMessage(content, { expandPromptTemplates: true })
             } catch (error) {
@@ -164,17 +190,17 @@ export function createHandoffChooser(pi: ExtensionAPI, handoff: HandoffService, 
                 const rollback = await fresh.switchSession(parentSession, { withSession: async (source) => { restore(source, pending) } })
                 if (!rollback.cancelled) return
               }
-              // File-less sessions have no resumable parent. Keep handoff + request in the fresh draft.
-              restore(fresh, { ...pending, text: `## Saved handoff\n\n${body}\n\n## Pending request\n\n${pending.text}` })
+              // File-less sessions have no resumable parent. Keep context + request in the fresh draft.
+              restore(fresh, { ...pending, text: `## ${fallbackHeading}\n\n${body}\n\n## Pending request\n\n${pending.text}` })
               fresh.ui.notify(`Could not send the request: ${String(error)}. Draft retained.`, "error")
               return
             }
             // A send can resolve after input was handled without a user message, or
-            // with only in-memory state. Verify the new request and handoff on disk.
+            // with only in-memory state. Verify the new request and context on disk.
             const added = fresh.sessionManager.getBranch().filter((entry) => !before.has(entry.id))
             const user = added.find((entry) => entry.type === "message" && entry.message.role === "user")
             const context = added.find((entry) => entry.type === "custom_message" &&
-              entry.customType === "cache-guard.handoff-context" && entry.content === body)
+              entry.customType === customType && entry.content === body)
             if (!user || !context || !persisted(fresh, [user, context])) {
               fresh.ui.notify("Destination request is not confirmed on disk. The source recovery draft was retained.", "warning")
               return
@@ -191,7 +217,8 @@ export function createHandoffChooser(pi: ExtensionAPI, handoff: HandoffService, 
         // Pi tears down the source before runtime creation. If it fails there, ctx can already be
         // stale; the pre-switch private draft still protects the request when resuming the source.
         if (!replaced) {
-          try { restore(ctx, pending); ctx.ui.notify(`Could not start the handoff session: ${String(error)}. Draft retained.`, "error") } catch { /* source draft was saved before dispatch */ }
+          const label = transition.kind === "transfer" ? "transferred session" : "handoff session"
+          try { restore(ctx, pending); ctx.ui.notify(`Could not start the ${label}: ${String(error)}. Draft retained.`, "error") } catch { /* source draft was saved before dispatch */ }
         }
       }
     },
@@ -223,10 +250,19 @@ export function createHandoffChooser(pi: ExtensionAPI, handoff: HandoffService, 
       // Save text AND images before dispatch; survives cancellation, reload, or runtime failure.
       if (!restore(ctx, pending)) return // Do not replace a session without a durable recovery draft.
       const token = randomUUID()
-      transitions.set(token, { sessionId: ctx.sessionManager.getSessionId(), pending, artifact })
+      transitions.set(token, { kind: "handoff", sessionId: ctx.sessionManager.getSessionId(), pending, artifact })
       try { pi.sendUserMessage(`/${BRIDGE} ${token}`, { expandPromptTemplates: true }) } catch (error) {
         transitions.delete(token)
         ctx.ui.notify(`Could not dispatch session choice: ${String(error)}. Draft retained.`, "error")
+      }
+    },
+    transfer(ctx: ExtensionContext, pending: Pending) {
+      if (!restore(ctx, pending)) return // Do not replace a session without a durable recovery draft.
+      const token = randomUUID()
+      transitions.set(token, { kind: "transfer", sessionId: ctx.sessionManager.getSessionId(), pending })
+      try { pi.sendUserMessage(`/${BRIDGE} ${token}`, { expandPromptTemplates: true }) } catch (error) {
+        transitions.delete(token)
+        ctx.ui.notify(`Could not dispatch session transfer: ${String(error)}. Draft retained.`, "error")
       }
     },
   }

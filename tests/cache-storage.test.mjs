@@ -18,7 +18,8 @@ import { createHandoffService } from "../extensions/handoff.ts"
 // Retry after interruption  | link/unlink or alias gap loses data | next start completes; old artifact path stays readable
 // Own files only            | generic handoffs adopted       | mixed/unowned handoffs and other extension files unchanged
 // Private state             | moved files retain public mode | directory 0700, settings/telemetry 0600 on POSIX
-// Concurrent starts         | other process steals lock      | held lock refuses migration and is not removed
+// Concurrent starts         | other process steals lock      | held lock refuses migration after the wait and is not removed
+// Parallel starts           | second process fails on lock   | processes that start together all succeed
 // Scope: local filesystem + actual Pi RPC startup, no model calls or live agent state.
 
 const runId = "12345678-1234-4234-8234-123456789abc"
@@ -196,11 +197,27 @@ for (const lock of ["migration", "legacy writer", "intermediate writer"]) test(`
   mkdirSync(h.dir)
   const path = lock === "migration" ? join(h.dir, ".migration.lock") : join(lock === "legacy writer" ? h.agentDir : h.dir, "cache-guard-observations.lock")
   writeFileSync(path, "held")
-  assert.throws(() => migrateCacheGuardStorage(h.agentDir), /migration failed/)
+  assert.throws(() => migrateCacheGuardStorage(h.agentDir, undefined, 100), /migration failed/)
   assert.equal(readFileSync(path, "utf8"), "held")
   assert.equal(readFileSync(join(h.agentDir, "cache-guard.json"), "utf8"), files[0][2])
   rmSync(path)
   migrateCacheGuardStorage(h.agentDir)
+  assertMigrated(h)
+})
+
+test("processes that start together all complete the migration", async t => {
+  const h = fixture(t); seed(h)
+  const module = new URL("../extensions/cache-storage.ts", import.meta.url).href
+  // Each process repeats the startup migration so that lock windows overlap.
+  const script = `import { migrateCacheGuardStorage } from ${JSON.stringify(module)}
+for (let i = 0; i < 300; i++) migrateCacheGuardStorage(${JSON.stringify(h.agentDir)})`
+  const results = await Promise.all(Array.from({ length: 6 }, () => new Promise(done => {
+    const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe"] })
+    let stderr = ""
+    child.stderr.on("data", data => { stderr += data })
+    child.on("close", code => done({ code, stderr }))
+  })))
+  for (const { code, stderr } of results) assert.equal(code, 0, stderr)
   assertMigrated(h)
 })
 

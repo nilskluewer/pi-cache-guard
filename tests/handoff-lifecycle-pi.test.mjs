@@ -152,6 +152,15 @@ test("real Pi completion display failure cannot undo a verified durable handoff"
 })
 
 test("real Pi auth rejection retains cancelled images until an edited request is persisted", { timeout: 15000 }, async (t) => {
+  const tokenVars = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+  const savedEnv = Object.fromEntries(tokenVars.map((key) => [key, process.env[key]]))
+  for (const key of tokenVars) delete process.env[key]
+  t.after(() => {
+    for (const key of tokenVars) {
+      if (savedEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[key]
+    }
+  })
   const h = await fixture(t, () => ({}))
   await h.session.prompt("Request with image", { images: [image] }) // Cancel the cold-send dialog.
   assert.equal(h.drafts().length, 1)

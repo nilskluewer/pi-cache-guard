@@ -122,9 +122,25 @@ function migrateHandoffs(agentDir: string, dir: string): void {
   }
 }
 
+/** Pi processes that start together each take the lock for a few milliseconds.
+ * Wait for the holder instead of failing; never remove a lock owned by another process. */
+function acquireLock(path: string, timeoutMs: number): number {
+  const deadline = Date.now() + timeoutMs
+  const sleep = new Int32Array(new SharedArrayBuffer(4))
+  for (;;) {
+    try { return openSync(path, "wx", 0o600) }
+    catch (error: any) {
+      if (error.code !== "EEXIST" || Date.now() >= deadline) throw error
+      Atomics.wait(sleep, 0, 0, 20)
+    }
+  }
+}
+
 /** Synchronous startup migration, before any settings, learner or recovery state is read.
  * All writers in this version use dir. Old Pi processes must be stopped before upgrade. */
-export function migrateCacheGuardStorage(agentRoot: string, onBackup: (path: string) => void = () => {}): string {
+export function migrateCacheGuardStorage(
+  agentRoot: string, onBackup: (path: string) => void = () => {}, lockTimeoutMs = 5000,
+): string {
   const agentDir = resolve(agentRoot), dir = cacheGuardDir(agentDir)
   mkdirSync(agentDir, { recursive: true, mode: 0o700 })
   try { mkdirSync(dir, { mode: 0o700 }) } catch (error: any) { if (error.code !== "EEXIST") throw error }
@@ -134,7 +150,7 @@ export function migrateCacheGuardStorage(agentRoot: string, onBackup: (path: str
   let fd: number | undefined
   const writerLocks: { path: string; fd: number }[] = []
   try {
-    fd = openSync(lock, "wx", 0o600)
+    fd = acquireLock(lock, lockTimeoutMs)
     // Cooperate with old learners too: checking for a lock without taking it
     // would let an old writer replace a file in the middle of its move.
     for (const root of [agentDir, dir]) {
