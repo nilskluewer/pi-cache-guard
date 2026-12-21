@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a crash when the status widget rendered after `/reload`, `/new`, `/resume`, or a fork. The widget now captures the theme before rendering and clears on session shutdown. Thanks to @gadenbuie for the fix (#2).
+
 ## [0.6.4]
 
 - Clarified the prompt cache and cache-miss cost features in the package description and README.
