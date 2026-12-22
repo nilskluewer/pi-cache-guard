@@ -4,6 +4,7 @@ import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agen
 
 export const DEFAULT_MAX_PACKET_CHARS = 11_000
 export const DEFAULT_MAX_CHAIN_DEPTH = 5
+const MAX_NEWER_BRANCHES = 3
 const MAX_JSONL_BYTES = 128 * 1024 * 1024
 
 export type TerminalState = "completed" | "aborted_mid_turn" | "error" | "open_tail" | "empty"
@@ -53,6 +54,16 @@ export interface TransferArtifacts {
   terminalErrors: string[]
 }
 
+/** Work on a branch outside the active one whose last message is later than the active branch's. */
+export interface NewerBranch {
+  leafId: string
+  leafLine: number
+  endedAt: string
+  userTurns: number
+  lastUser?: { line: number; text: string }
+  lastReply?: { line: number; text: string }
+}
+
 export interface TransferPacket {
   source: {
     sessionId: string
@@ -72,6 +83,7 @@ export interface TransferPacket {
     compactionsOnBranch: number
     userTurns: number
   }
+  newerBranches: NewerBranch[]
   lineage: LineageNode[]
   terminalState: TerminalState
   compactionSummaries: string[]
@@ -251,10 +263,79 @@ function countForks(entries: Array<Record<string, any>>): number {
   return forks
 }
 
+function messageTimeMs(entry: Record<string, any>): number | undefined {
+  if (entry.type !== "message") return undefined
+  return parseIsoMs(entry.timestamp ?? entry.message?.timestamp)
+}
+
+/**
+ * Find branches with messages later than the active branch's last message, newest first.
+ * Each subtree hanging off the active branch yields at most one result: the path to its latest message.
+ */
+function collectNewerBranches(branch: IndexedEntry[], allEntries: IndexedEntry[]): NewerBranch[] {
+  const activeIds = new Set(branch.map((item) => item.entry.id))
+  const activeEnd = branch.reduce((max, { entry }) => Math.max(max, messageTimeMs(entry) ?? -Infinity), -Infinity)
+  const byId = new Map<string, IndexedEntry>()
+  for (const item of allEntries) {
+    if (typeof item.entry.id === "string" && item.entry.id) byId.set(item.entry.id, item)
+  }
+
+  const pathOutsideActive = (leaf: IndexedEntry): IndexedEntry[] => {
+    const path: IndexedEntry[] = []
+    const seen = new Set<string>()
+    let cursor: IndexedEntry | undefined = leaf
+    while (cursor && !activeIds.has(cursor.entry.id) && !seen.has(cursor.entry.id)) {
+      seen.add(cursor.entry.id)
+      path.push(cursor)
+      cursor = byId.get(cursor.entry.parentId)
+    }
+    return path.reverse()
+  }
+
+  const newer = allEntries
+    .filter(({ entry }) => typeof entry.id === "string" && !activeIds.has(entry.id))
+    .map((item) => ({ item, ms: messageTimeMs(item.entry) }))
+    .filter((candidate): candidate is { item: IndexedEntry; ms: number } => (candidate.ms ?? -Infinity) > activeEnd)
+    .sort((a, b) => b.ms - a.ms || b.item.line - a.item.line)
+
+  const claimedRoots = new Set<string>()
+  const result: NewerBranch[] = []
+  for (const { item, ms } of newer) {
+    const path = pathOutsideActive(item)
+    const rootId = path[0].entry.id
+    if (claimedRoots.has(rootId)) continue
+    claimedRoots.add(rootId)
+
+    let userTurns = 0
+    let lastUser: NewerBranch["lastUser"]
+    let lastReply: NewerBranch["lastReply"]
+    for (const { line, entry } of path) {
+      const role = entry.type === "message" ? entry.message?.role : undefined
+      if (role !== "user" && role !== "assistant") continue
+      const text = redactText(extractTextAndImages(entry.message.content).text).replace(/\s+/g, " ").trim()
+      if (role === "user") {
+        userTurns += 1
+        lastUser = { line, text }
+        lastReply = undefined
+      } else if (text) {
+        lastReply = { line, text }
+      }
+    }
+    result.push({
+      leafId: item.entry.id,
+      leafLine: item.line,
+      endedAt: new Date(ms).toISOString(),
+      userTurns,
+      lastUser,
+      lastReply,
+    })
+  }
+  return result
+}
+
 function reconstructActiveBranch(allEntries: IndexedEntry[], leafId?: string | null): {
   branch: IndexedEntry[]
   resolvedLeafId: string | null
-  forksInFile: number
 } {
   const byId = new Map<string, IndexedEntry>()
   let lastWithId: IndexedEntry | undefined
@@ -264,9 +345,8 @@ function reconstructActiveBranch(allEntries: IndexedEntry[], leafId?: string | n
       lastWithId = item
     }
   }
-  const forksInFile = countForks(allEntries.map((item) => item.entry))
   const start = (leafId && byId.get(leafId)) || lastWithId
-  if (!start) return { branch: allEntries, resolvedLeafId: null, forksInFile }
+  if (!start) return { branch: allEntries, resolvedLeafId: null }
 
   const branch: IndexedEntry[] = []
   const seen = new Set<string>()
@@ -282,7 +362,7 @@ function reconstructActiveBranch(allEntries: IndexedEntry[], leafId?: string | n
     cursor = typeof pid === "string" && pid ? byId.get(pid) : undefined
   }
   branch.reverse()
-  return { branch, resolvedLeafId: start.entry.id ?? null, forksInFile }
+  return { branch, resolvedLeafId: start.entry.id ?? null }
 }
 
 function readRegularJsonl(path: string): { header: Partial<SessionHeader>; entries: IndexedEntry[] } | undefined {
@@ -507,8 +587,7 @@ function addExternalRefs(text: string, refs: Set<string>) {
 function extractCore(
   meta: SessionMeta,
   branch: IndexedEntry[],
-  totalEntries: number,
-  forksInFile: number,
+  allEntries: IndexedEntry[],
   opts: ExtractOptions,
 ): TransferPacket {
   const toolResults = new Map<string, { isError: boolean; text: string }>()
@@ -721,12 +800,13 @@ function extractCore(
     },
     stats: {
       activeEntries: branch.length,
-      totalEntries,
-      forksInFile,
+      totalEntries: allEntries.length,
+      forksInFile: countForks(allEntries.map((item) => item.entry)),
       abortsOnBranch,
       compactionsOnBranch,
       userTurns: turns.length,
     },
+    newerBranches: collectNewerBranches(branch, allEntries),
     lineage,
     terminalState,
     compactionSummaries,
@@ -742,30 +822,38 @@ function extractCore(
   }
 }
 
-/** Extract a TransferPacket directly from live SessionManager entries (supports file-less sessions). */
+/**
+ * Extract a TransferPacket directly from live SessionManager entries (supports file-less sessions).
+ *
+ * A SessionManager only knows the entries its own process loaded or wrote. When two Pi processes have the
+ * same session open, the file also holds the other process's branch, so saved entries are merged in.
+ */
 export function extractFromSessionEntries(
   meta: SessionMeta,
   branchEntries: readonly SessionEntry[],
   allEntries: readonly SessionEntry[] = branchEntries,
   opts: ExtractOptions = {},
 ): TransferPacket {
-  const lineById = new Map<string, number>()
+  const saved = meta.sessionFile ? readRegularJsonl(meta.sessionFile) : undefined
+  const merged: IndexedEntry[] = saved?.header.id === meta.sessionId ? [...saved.entries] : []
+  const lineById = new Map<string, number>(merged.map(({ line, entry }) => [entry.id, line]))
   allEntries.forEach((entry, idx) => {
-    if (entry && typeof (entry as any).id === "string") lineById.set((entry as any).id, idx + 2)
+    if (!entry || lineById.has(entry.id)) return
+    lineById.set(entry.id, idx + 2)
+    merged.push({ line: idx + 2, entry: entry as Record<string, any> })
   })
-  const indexed: IndexedEntry[] = branchEntries.map((entry, idx) => ({
-    line: lineById.get((entry as any).id) ?? idx + 2,
+  const branch: IndexedEntry[] = branchEntries.map((entry, idx) => ({
+    line: lineById.get(entry.id) ?? idx + 2,
     entry: entry as Record<string, any>,
   }))
-  const forksInFile = countForks(allEntries as Array<Record<string, any>>)
-  return extractCore(meta, indexed, allEntries.length, forksInFile, opts)
+  return extractCore(meta, branch, merged, opts)
 }
 
 /** Extract a TransferPacket from a saved Pi session JSONL file, reconstructing its active parentId branch. */
 export function extractFromSessionFile(sessionFile: string, opts: ExtractOptions = {}): TransferPacket {
   const parsed = readRegularJsonl(sessionFile)
   if (!parsed) throw new Error(`Cannot read regular session JSONL file: ${sessionFile}`)
-  const { branch, resolvedLeafId, forksInFile } = reconstructActiveBranch(parsed.entries, opts.leafId)
+  const { branch, resolvedLeafId } = reconstructActiveBranch(parsed.entries, opts.leafId)
   const meta: SessionMeta = {
     sessionId: typeof parsed.header.id === "string" ? parsed.header.id : basename(sessionFile, ".jsonl"),
     sessionFile,
@@ -774,7 +862,7 @@ export function extractFromSessionFile(sessionFile: string, opts: ExtractOptions
     parentSession: typeof parsed.header.parentSession === "string" ? parsed.header.parentSession : undefined,
     leafId: resolvedLeafId,
   }
-  return extractCore(meta, branch, parsed.entries.length, forksInFile, opts)
+  return extractCore(meta, branch, parsed.entries, opts)
 }
 
 function renderTurnBlock(
@@ -823,6 +911,27 @@ export function formatTransferPacketMarkdown(packet: TransferPacket, opts: Forma
       (packet.stats.compactionsOnBranch ? ` · ${packet.stats.compactionsOnBranch} compaction${packet.stats.compactionsOnBranch === 1 ? "" : "s"}` : ""),
     `- **Terminal state:** \`${packet.terminalState}\``,
   ]
+
+  const newerBranchLines: string[] = []
+  if (packet.newerBranches.length > 0) {
+    newerBranchLines.push(
+      "",
+      "## Newer Work on Skipped Branches",
+      "Not part of the active branch. Commits, releases or file changes made there may still apply, so check them against live state.",
+    )
+    for (const b of packet.newerBranches.slice(0, MAX_NEWER_BRANCHES)) {
+      const turns = `${b.userTurns} user turn${b.userTurns === 1 ? "" : "s"}`
+      newerBranchLines.push(`- **Branch ending at L${b.leafLine}** (\`${b.leafId}\`) · ${turns} · last activity ${b.endedAt}`)
+      if (b.lastUser) newerBranchLines.push(`  - **[L${b.lastUser.line}] Last user message:** ${middleTruncate(b.lastUser.text || "(empty)", 240)}`)
+      newerBranchLines.push(
+        b.lastReply
+          ? `  - **[L${b.lastReply.line}] Last reply:** ${middleTruncate(b.lastReply.text, 500)}`
+          : "  - **Last reply:** none recorded",
+      )
+    }
+    const hidden = packet.newerBranches.length - MAX_NEWER_BRANCHES
+    if (hidden > 0) newerBranchLines.push(`- (+${hidden} more; inspect the source session file)`)
+  }
 
   const lineageLines: string[] = []
   if (packet.lineage.length > 0) {
@@ -874,7 +983,7 @@ export function formatTransferPacketMarkdown(packet: TransferPacket, opts: Forma
     for (const err of terminalErrors) artifactLines.push(`  - ${err}`)
   }
 
-  const fixedPrefix = [...headerLines, ...lineageLines, ...compactionLines].join("\n")
+  const fixedPrefix = [...headerLines, ...newerBranchLines, ...lineageLines, ...compactionLines].join("\n")
   const fixedSuffix = artifactLines.join("\n")
 
   // Progressive tightening tiers for conversation turns so Turn 1, the recent tail, and artifacts survive intact.
