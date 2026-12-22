@@ -272,3 +272,82 @@ test("omits recovered mid-turn errors on completed turns, trims JSON-escaped URL
   assert.ok(packet.artifacts.externalRefs.includes("https://rewe.atlassian.net/wiki/spaces/ATools/pages/12345/Doc"))
   assert.equal(packet.artifacts.externalRefs.some((r) => r.includes("**Extra")), false)
 })
+
+const NEWER_ID = "01a20000-0000-7000-8000-0000000000f1"
+const msg = (id, parentId, minute, role, text) => ({
+  type: "message",
+  id,
+  parentId,
+  timestamp: `2026-12-21T16:${String(minute).padStart(2, "0")}:00.000Z`,
+  message: { role, content: [{ type: "text", text }], ...(role === "assistant" ? { stopReason: "stop" } : {}) },
+})
+
+function twoProcessSession(t) {
+  const root = mkdtempSync(join(tmpdir(), "session-extract-newer-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, `2026-12-21T16-00-00-000Z_${NEWER_ID}.jsonl`)
+  const header = { type: "session", version: 3, id: NEWER_ID, timestamp: "2026-12-21T16:00:00.000Z", cwd: "/repo" }
+  const mine = [
+    msg("s1", null, 1, "user", "Build transfer and graph"),
+    msg("s2", "s1", 2, "assistant", "Two options"),
+    msg("a1", "s2", 10, "user", "Research the graph"),
+    msg("a2", "a1", 48, "assistant", "Graph blueprint"),
+  ]
+  const otherProcess = [
+    msg("b1", "s2", 5, "user", "Implement transfer"),
+    msg("b2", "b1", 6, "assistant", "Implemented"),
+    msg("b3", "b2", 53, "user", "push it with token glpat-abcdefghijklmnop"),
+    msg("b4", "b3", 59, "assistant", "Published 0.7.0"),
+  ]
+  const older = [msg("c1", "s1", 3, "user", "OLDER ABANDONED IDEA")]
+  writeJsonl(file, [header, mine[0], mine[1], older[0], otherProcess[0], otherProcess[1], mine[2], mine[3], otherProcess[2], otherProcess[3]])
+  return { file, mine, meta: { sessionId: NEWER_ID, sessionFile: file, leafId: "a2" } }
+}
+
+test("reports newer work another process saved to the same session file", (t) => {
+  const { mine, meta } = twoProcessSession(t)
+  // The live manager holds only its own entries; the other branch exists only on disk.
+  const packet = extractFromSessionEntries(meta, mine, mine)
+
+  assert.equal(packet.stats.totalEntries, 9)
+  assert.equal(packet.stats.activeEntries, 4)
+  assert.deepEqual(packet.newerBranches, [
+    {
+      leafId: "b4",
+      leafLine: 10,
+      endedAt: "2026-12-21T16:59:00.000Z",
+      userTurns: 2,
+      lastUser: { line: 9, text: "push it with token [REDACTED_TOKEN]" },
+      lastReply: { line: 10, text: "Published 0.7.0" },
+    },
+  ])
+  assert.deepEqual(packet.turns.map((turn) => [turn.userLine, turn.assistantLine]), [[2, 3], [7, 8]], "turns cite real file lines")
+
+  const md = formatTransferPacketMarkdown(packet)
+  assert.match(md, /## Newer Work on Skipped Branches/)
+  assert.match(md, /\[L10\] Last reply:\*\* Published 0\.7\.0/)
+  assert.doesNotMatch(md, /OLDER ABANDONED IDEA/)
+})
+
+test("reads the same newer branch from a saved file and omits the section when the active branch is newest", (t) => {
+  const { file } = twoProcessSession(t)
+  assert.deepEqual(extractFromSessionFile(file, { leafId: "a2" }).newerBranches.map((b) => b.leafId), ["b4"])
+
+  const newest = extractFromSessionFile(file, { leafId: "b4" })
+  assert.deepEqual(newest.newerBranches, [])
+  assert.doesNotMatch(formatTransferPacketMarkdown(newest), /Newer Work on Skipped Branches/)
+})
+
+test("reports work another process appended directly after the active leaf", (t) => {
+  const { file, mine, meta } = twoProcessSession(t)
+  const continued = [msg("d1", "a2", 50, "user", "Continue here"), msg("d2", "d1", 51, "assistant", "Continued")]
+  writeFileSync(file, continued.map((entry) => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" })
+  assert.deepEqual(extractFromSessionEntries(meta, mine, mine).newerBranches.map((b) => b.leafId), ["b4", "d2"])
+})
+
+test("ignores a session file whose header belongs to another session", (t) => {
+  const { mine, meta } = twoProcessSession(t)
+  const packet = extractFromSessionEntries({ ...meta, sessionId: "01a20000-0000-7000-8000-0000000000f2" }, mine, mine)
+  assert.equal(packet.stats.totalEntries, 4)
+  assert.deepEqual(packet.newerBranches, [])
+})

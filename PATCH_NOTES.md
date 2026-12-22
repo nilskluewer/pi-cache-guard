@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- `/transfer-session` packets include work that another Pi process saved to the same session file. A **Newer Work on Skipped Branches** section shows the last request and reply of each skipped branch with later activity than the active one.
+- `L` line references in transfer packets match the session file.
+
 ## [0.7.0] - 2026-12-21
 
 ### Added
