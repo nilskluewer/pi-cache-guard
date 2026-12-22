@@ -307,6 +307,10 @@ Thanks to [@paulrohde675](https://github.com/paulrohde675) for contributing to t
 
 See [PATCH_NOTES.md](./PATCH_NOTES.md) for the full release history.
 
+### `0.7.1` (2026-12-22)
+
+- **Fixed**: `/transfer-session` includes newer work that another Pi process saved to the same session file, and its line references match the file.
+
 ### `0.7.0` (2026-12-21)
 
 - **Added**: `/transfer-session [optional focus]` and the cold-cache dialog **Transfer to new session · $0 old-session cost** choice, powered by a pure-Node deterministic active-branch & multi-hop lineage extractor (`extensions/session-extract.ts`, collapsible `cache-guard.transfer-context` renderer, standalone `extensions/transfer-session.ts` entrypoint, and private `<agentDir>/cache-guard/transfers/` packets).
