@@ -1,6 +1,6 @@
 {
   "name": "@nilskluewer/pi-cache-guard",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Prompt cache countdown and cache-miss cost warnings for the Pi coding agent, with estimates informed by reported cache hits and misses.",
   "type": "module",
   "keywords": [
