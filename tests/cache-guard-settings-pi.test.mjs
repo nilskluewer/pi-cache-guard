@@ -309,3 +309,34 @@ test("real Pi /cache-guard menu History item and /cache-guard history subcommand
   assert.doesNotMatch(h.editors[2].text, /anthropic\/claude-sonnet-5-5/)
   assert.equal(h.bytes(), h.originalBytes)
 })
+
+test("real Pi /cache-guard variants opens comparison doc and fold/transfer/handoff visibility toggles persist", { timeout: 10000 }, async (t) => {
+  const h = await fixture(t, {
+    choose: (choices) => choices.find((c) => c.startsWith("Dialog · Fold conversation ·")),
+  })
+
+  await h.prompt("/cache-guard variants")
+  assert.equal(h.selects.length, 0)
+  assert.equal(h.editors.length, 1)
+  assert.equal(h.editors[0].title, "Cache Guard · Variants & Differences")
+  assert.match(h.editors[0].text, /Fold conversation & continue \[shown in dialog\]/)
+  assert.match(h.editors[0].text, /Transfer to new session — Verbatim \(default\) \[shown in dialog\]/)
+  assert.match(h.editors[0].text, /Transfer `--fresh`/)
+  assert.match(h.editors[0].text, /Saved handoff \[shown in dialog\]/)
+
+  // One-click toggle in main menu hides Fold conversation.
+  await h.prompt("/cache-guard")
+  assert.equal(h.selects.length, 1)
+  assert.equal(h.saved().showFoldOption, false)
+
+  // Subcommands toggle transfer and handoff visibility directly.
+  await h.prompt("/cache-guard transfer off")
+  assert.equal(h.saved().showTransferOption, false)
+  await h.prompt("/cache-guard handoff hide")
+  assert.equal(h.saved().showHandoffOption, false)
+
+  await h.prompt("/cache-guard variants")
+  assert.match(h.editors[1].text, /Fold conversation & continue \[hidden in dialog\]/)
+  assert.match(h.editors[1].text, /Transfer to new session — Verbatim \(default\) \[hidden in dialog\]/)
+  assert.match(h.editors[1].text, /Saved handoff \[hidden in dialog\]/)
+})

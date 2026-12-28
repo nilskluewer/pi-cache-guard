@@ -258,6 +258,7 @@ When the prompt cache has expired and older tool outputs or thinking blocks can 
 - **Protects recent work & diagnostics:** keeps the last 2 user turns (or last 4 tool results in long single-turn sessions) and all error tool outputs (`isError: true`) intact.
 - **Cache-preserving after the fold:** the exact placeholder map is frozen in a `cache-guard.fold` session entry so subsequent turns send a byte-identical prefix and hit the newly written prompt cache.
 - **Manual trigger:** run `/fold-conversation` anytime to test folding outside the cold-cache dialog.
+- **Customize dialog options & compare variants:** run `/cache-guard variants` (or pick `ℹ Variants` in `/cache-guard`) to compare Continue, Fold, Transfer (Verbatim), Transfer `--fresh`, and Saved Handoff side-by-side. Toggle which choices appear in the cold-cache dialog via `/cache-guard` or `/cache-guard fold on|off`, `/cache-guard transfer on|off`, and `/cache-guard handoff on|off|show|hide`.
 
 ## Continue with a saved handoff
 

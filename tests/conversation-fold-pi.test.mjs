@@ -269,3 +269,19 @@ test("/fold-conversation command folds older tool outputs manually and reports w
   await h.runtime.session.prompt("/fold-conversation")
   assert.ok(h.notes.some((n) => n.text.includes("Nothing substantial to fold")))
 })
+
+test("hiding fold and transfer options in settings removes them from the cold-cache dialog", { timeout: 15000 }, async (t) => {
+  const h = await createFoldRuntime(t, {
+    pick: (choices) => choices.find((c) => c.startsWith("Cancel")),
+  })
+  await h.runtime.session.prompt("/cache-guard fold off")
+  await h.runtime.session.prompt("/cache-guard transfer off")
+
+  await h.runtime.session.prompt("Continue refactoring")
+  assert.deepEqual(h.errors, [])
+  assert.equal(h.dialogs.length, 1)
+  const choices = h.dialogs[0].choices
+  assert.equal(choices.some((c) => c.startsWith("Fold conversation")), false, "Fold option must be hidden")
+  assert.equal(choices.some((c) => c.startsWith("Transfer to new session")), false, "Transfer option must be hidden")
+  assert.ok(choices.some((c) => c.startsWith("Continue with")), "Continue stays visible")
+})
