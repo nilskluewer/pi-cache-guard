@@ -235,13 +235,29 @@ When returning after a break or when the prompt cache has gone stale, `/transfer
 
 ```text
 /transfer-session                       extract active branch, verify live git/MR state, report a Continuation Brief
+/transfer-session --fresh [focus]       omit prior assistant prose; carry North Star, user constraints & artifact ledger
 /transfer-session check if MR !157 merged   verify live state and continue directly with the given focus
 ```
 
-- **Deterministic extraction (no model call on the old session):** walks the active `parentId` branch, lists skipped branches only when they hold newer work (for example from a second Pi process on the same session), follows chained `parentSession` / Turn-0 session references up to 5 hops to keep the root North Star, preserves `compaction` and `branch_summary` entries, attributes terminal aborts/errors to the interrupted turn, redacts secrets/tokens/base64 blobs, and extracts an artifact ledger (modified files, skills used, external MR/PR/issue/Confluence URLs, git branches, recent test/build/git verifications).
-- **Live-state reconciliation:** injects the compact packet (`cache-guard.transfer-context`, collapsible in the TUI) along with the source session's `ID` and `File` path (for `pi-sessions` drill-down) and directs the fresh agent to run read-only live checks (`git`, MRs/PRs, CI, files) before mutating code.
-- **Cold-cache dialog integration:** whenever the cold-cache warning appears, **Transfer to new session · $0 old-session cost** is offered right below Continue, carrying over your pending prompt, templates/skills, and attached images with the same draft-recovery and rollback safety as saved handoffs.
+- **Deterministic extraction (no model call on the old session):** walks the active `parentId` branch, keeps user and assistant prose verbatim (up to a 64k-char default budget, trimming tool stubs first and protecting user prompts longest), attaches inline one-line tool stubs marked `(not in context)` per turn, lists skipped branches only when they hold newer work (for example from a second Pi process on the same session), follows chained `parentSession` / Turn-0 session references up to 5 hops to keep the root North Star, preserves `compaction` and `branch_summary` entries, attributes terminal aborts/errors to the interrupted turn, redacts secrets/tokens/base64 blobs, and extracts an artifact ledger (modified files, skills used, external MR/PR/issue/Confluence URLs, git branches, recent test/build/git verifications).
+- **Live-state reconciliation & full-session recall:** injects the packet (`cache-guard.transfer-context`, collapsible in the TUI) along with the full unfiltered source session's `ID` and file path (for `pi-sessions` / `grep` / `read` drill-down) and directs the fresh agent to verify live state and never guess omitted `(not in context)` tool outputs.
+- **Cold-cache dialog integration:** whenever the cold-cache warning appears, **Transfer to new session · $0 old-session cost** is offered below Continue, carrying over your pending prompt, templates/skills, and attached images with the same draft-recovery and rollback safety as saved handoffs.
 - **Standalone use:** load only `extensions/transfer-session.ts` directly (`pi -e ./extensions/transfer-session.ts` or as a single-file package entry in `settings.json`) if you want `/transfer-session` without the countdown or cold-cache guard.
+
+## Fold conversation on cache expiry (`/fold-conversation`)
+
+When the prompt cache has expired and older tool outputs or thinking blocks can be folded for meaningful savings (at least ~2k tokens), the cold-cache dialog offers an optional **Fold conversation & continue** choice showing the reduced cold prompt cost and estimated savings:
+
+```text
+> Continue with Claude Sonnet 5.5 · estimated prompt/cache cost ~$0.94
+  Fold conversation & continue with Claude Sonnet 5.5 · ~$0.41 (saves ~$0.53, -~85k tokens)
+  Transfer to new session · $0 old-session cost
+```
+
+- **Non-destructive & lossless on disk:** replaces older `toolResult` payloads with one-line `(not in context)` placeholders and drops older `thinking` blocks via Pi's `context` hook. Original outputs stay untouched in the session JSONL file.
+- **Protects recent work & diagnostics:** keeps the last 2 user turns (or last 4 tool results in long single-turn sessions) and all error tool outputs (`isError: true`) intact.
+- **Cache-preserving after the fold:** the exact placeholder map is frozen in a `cache-guard.fold` session entry so subsequent turns send a byte-identical prefix and hit the newly written prompt cache.
+- **Manual trigger:** run `/fold-conversation` anytime to test folding outside the cold-cache dialog.
 
 ## Continue with a saved handoff
 

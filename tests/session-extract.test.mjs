@@ -88,6 +88,9 @@ test("reconstructs active parentId branch and excludes abandoned forks", (t) => 
   assert.match(md, /git-glab-commands/)
   assert.match(md, /merge_requests\/157/)
   assert.match(md, /npm test.*14 passed/)
+  assert.match(md, /\*\*Actions:\*\*.*edit `src\/templates\.ts` \(\+2\/-1\)/)
+  assert.match(md, /read `\/skills\/git-glab-commands\/SKILL\.md` \(not in context\)/)
+  assert.match(md, /bash `npm test` -> OK: 14 passed in 0\.4s \(output not in context\)/)
 })
 
 test("walks multi-hop lineage across parentSession headers and Turn-0 UUID references without cycles", (t) => {
@@ -350,4 +353,58 @@ test("ignores a session file whose header belongs to another session", (t) => {
   const packet = extractFromSessionEntries({ ...meta, sessionId: "01a20000-0000-7000-8000-0000000000f2" }, mine, mine)
   assert.equal(packet.stats.totalEntries, 4)
   assert.deepEqual(packet.newerBranches, [])
+})
+
+test("deduplicates inline tool stubs, redacts secrets in stubs, protects user prompts when trimming, and supports fresh mode", () => {
+  const manager = SessionManager.inMemory("/repo/app")
+  manager.appendMessage({ role: "user", content: "CONSTRAINT: Never touch src/billing.ts", timestamp: 1000 })
+  manager.appendMessage({
+    role: "assistant",
+    provider: "github-copilot",
+    api: "anthropic-messages",
+    model: "claude-sonnet-5.5",
+    content: [
+      { type: "toolCall", id: "r1", name: "read", arguments: { path: "src/auth.ts" } },
+      { type: "toolCall", id: "r2", name: "read", arguments: { path: "src/auth.ts" } },
+      { type: "toolCall", id: "g1", name: "grep", arguments: { pattern: "glpat-secret1234567890", path: "src" } },
+      { type: "toolCall", id: "w1", name: "write", arguments: { path: "src/new.ts", content: "a\nb\nc" } },
+    ],
+    stopReason: "toolUse",
+    timestamp: 1100,
+  })
+  manager.appendMessage({ role: "toolResult", toolCallId: "r1", isError: false, content: [{ type: "text", text: "file body" }], timestamp: 1101 })
+  manager.appendMessage({ role: "toolResult", toolCallId: "r2", isError: false, content: [{ type: "text", text: "file body" }], timestamp: 1102 })
+  manager.appendMessage({ role: "toolResult", toolCallId: "g1", isError: false, content: [{ type: "text", text: "no match" }], timestamp: 1103 })
+  manager.appendMessage({ role: "toolResult", toolCallId: "w1", isError: false, content: [{ type: "text", text: "written" }], timestamp: 1104 })
+  manager.appendMessage({
+    role: "assistant",
+    provider: "github-copilot",
+    api: "anthropic-messages",
+    model: "claude-sonnet-5.5",
+    content: [{ type: "text", text: "DEAD_END_PROSE: Tried an experimental cache bypass." }],
+    stopReason: "stop",
+    timestamp: 1200,
+  })
+
+  const packet = extractFromSessionEntries(
+    { sessionId: manager.getSessionId(), cwd: "/repo/app", leafId: manager.getLeafId() },
+    manager.getBranch(),
+    manager.getEntries(),
+  )
+
+  assert.equal(packet.turns[0].toolStubs.filter((s) => s.includes("read `src/auth.ts`")).length, 1, "duplicate read stubs collapse")
+  assert.ok(packet.turns[0].toolStubs.some((s) => s.includes("grep `[REDACTED_TOKEN]` in `src` (not in context)")))
+  assert.ok(packet.turns[0].toolStubs.some((s) => s.includes("write `src/new.ts` (+3 lines)")))
+
+  const verbatim = formatTransferPacketMarkdown(packet)
+  assert.match(verbatim, /CONSTRAINT: Never touch src\/billing\.ts/)
+  assert.match(verbatim, /DEAD_END_PROSE/)
+  assert.match(verbatim, /\*\*Actions:\*\*/)
+  assert.doesNotMatch(verbatim, /glpat-secret1234567890/)
+
+  const fresh = formatTransferPacketMarkdown(packet, { mode: "fresh" })
+  assert.match(fresh, /CONSTRAINT: Never touch src\/billing\.ts/)
+  assert.match(fresh, /src\/new\.ts/)
+  assert.doesNotMatch(fresh, /DEAD_END_PROSE/)
+  assert.doesNotMatch(fresh, /\*\*Actions:\*\*/)
 })

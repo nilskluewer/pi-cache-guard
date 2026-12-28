@@ -21,6 +21,7 @@ import {
 import { createHandoffService, type HandoffOptions } from "./handoff.ts"
 import { createHandoffChooser } from "./handoff-choice.ts"
 import { registerTransferFeature } from "./transfer-session.ts"
+import { registerConversationFold } from "./conversation-fold.ts"
 import { CacheLearner } from "./cache-learning.ts"
 import { cacheLifetime, handoffPauseReason, nativeWarmingMode } from "./cache-policy.ts"
 import { collectCacheHistory, formatCacheHistoryReport } from "./cache-history.ts"
@@ -131,6 +132,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
   const handoff = createHandoffService(pi, { ...options.handoff, agentDir })
   const chooser = createHandoffChooser(pi, handoff, agentDir)
   const transfer = registerTransferFeature(pi, { agentDir })
+  const folder = registerConversationFold(pi, () => learner.reset())
   let timer: ReturnType<typeof setInterval> | undefined
   let current: ExtensionContext | undefined
   let placement = loadSettings(settingsPath).placement ?? DEFAULT_PLACEMENT
@@ -618,6 +620,10 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
 
     const saved = chooser.offer(ctx)
     const send = `Continue with ${model.name} · estimated prompt/cache cost ~${formatUsd(cost)} (${model.provider}/${model.id})`
+    const foldPlan = folder.plan(ctx, { model, retention, tokens, coldCostUsd: cost })
+    const foldChoice = foldPlan
+      ? `Fold conversation & continue with ${model.name} · ~${formatUsd(foldPlan.foldedCostUsd)} (saves ~${formatUsd(foldPlan.savingsUsd)}, -~${formatTokens(foldPlan.savedTokens)} tokens)`
+      : undefined
     const transferChoice = transfer.canTransfer(ctx) ? "Transfer to new session · $0 old-session cost" : undefined
     const alternatives = new Map(
       scopedModelOptions(ctx.scopedModels.map((entry) => entry.model), tokens, retention)
@@ -638,6 +644,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
         choice = await ctx.ui.select(title, [
           ...(saved ? [saved.label] : []),
           send,
+          ...(foldChoice ? [foldChoice] : []),
           ...(transferChoice ? [transferChoice] : []),
           ...alternatives.keys(),
           cancel,
@@ -651,6 +658,24 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
       return { action: "handled" as const }
     }
     if (choice === send) return proceed()
+    if (foldChoice && foldPlan && choice === foldChoice) {
+      folder.apply(ctx, foldPlan)
+      const detail = [
+        foldPlan.toolResultCount
+          ? `${foldPlan.toolResultCount} tool output${foldPlan.toolResultCount === 1 ? "" : "s"}`
+          : undefined,
+        foldPlan.thinkingCount
+          ? `${foldPlan.thinkingCount} thinking block${foldPlan.thinkingCount === 1 ? "" : "s"}`
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" and ")
+      ctx.ui.notify(
+        `Folded ${detail} (-~${formatTokens(foldPlan.savedTokens)} tokens). Originals remain in the session file.`,
+        "info",
+      )
+      return proceed()
+    }
     if (saved && choice === saved.label) {
       chooser.replace(ctx, pending, saved.artifact)
       return { action: "handled" as const }
