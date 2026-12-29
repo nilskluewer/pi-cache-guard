@@ -58,6 +58,7 @@ type Settings = {
   budgetUsd?: number
   autoHandoff?: boolean
   handoffColdCostThresholdUsd?: number
+  autoFold?: boolean
   showFoldOption?: boolean
   showTransferOption?: boolean
   showHandoffOption?: boolean
@@ -67,14 +68,14 @@ function loadSettings(settingsPath: string): Settings {
   try {
     if (!existsSync(settingsPath)) return {}
     const raw = JSON.parse(readFileSync(settingsPath, "utf8"))
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { autoHandoff: false }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { autoHandoff: false, autoFold: false }
     const settings: Settings = {}
     let malformed = false
     if ("placement" in raw) {
       if (typeof raw.placement === "string" && isPlacement(raw.placement)) settings.placement = raw.placement
       else malformed = true
     }
-    for (const key of ["autoHandoff", "showFoldOption", "showTransferOption", "showHandoffOption"] as const) {
+    for (const key of ["autoHandoff", "autoFold", "showFoldOption", "showTransferOption", "showHandoffOption"] as const) {
       if (!(key in raw)) continue
       if (typeof raw[key] === "boolean") settings[key] = raw[key]
       else malformed = true
@@ -85,11 +86,14 @@ function loadSettings(settingsPath: string): Settings {
       else malformed = true
     }
     // The old handoffThresholdUsd measured lifetime spending. Never use it as a prompt estimate.
-    if (malformed) settings.autoHandoff = false
+    if (malformed) {
+      settings.autoHandoff = false
+      settings.autoFold = false
+    }
     return settings
   } catch {
     // A missing preference defaults on; an unreadable/malformed settings file must not.
-    return { autoHandoff: false }
+    return { autoHandoff: false, autoFold: false }
   }
 }
 
@@ -141,7 +145,11 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
   const handoff = createHandoffService(pi, { ...options.handoff, agentDir })
   const chooser = createHandoffChooser(pi, handoff, agentDir)
   const transfer = registerTransferFeature(pi, { agentDir })
-  const folder = registerConversationFold(pi, () => learner.reset())
+  let autoFold = loadSettings(settingsPath).autoFold ?? true
+  const folder = registerConversationFold(pi, {
+    onApplied: () => learner.reset(),
+    isAutoFoldEnabled: () => autoFold,
+  })
   let timer: ReturnType<typeof setInterval> | undefined
   let current: ExtensionContext | undefined
   let placement = loadSettings(settingsPath).placement ?? DEFAULT_PLACEMENT
@@ -348,6 +356,17 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     ctx.ui.notify(`Automatic handoff threshold: estimated current-context cold prompt/cache cost must exceed ${formatUsd(usd)}. Cold-send budget is unchanged.`, "info")
   }
 
+  const setAutoFold = (ctx: ExtensionContext, enabled: boolean) => {
+    autoFold = enabled
+    save(ctx, { autoFold: enabled })
+    ctx.ui.notify(
+      enabled
+        ? "Auto-fold before compaction: on. Older tool outputs & thinking blocks fold automatically via native context_edit when reaching Pi's compaction threshold; auto-compaction runs only if still needed."
+        : "Auto-fold before compaction: off.",
+      "info",
+    )
+  }
+
   const setFoldOption = (ctx: ExtensionContext, enabled: boolean) => {
     showFoldOption = enabled
     save(ctx, { showFoldOption: enabled })
@@ -488,8 +507,8 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
       "- Cost: full cold-cache rebuild price.",
       "- Best for: short sessions or when every older tool output is still needed verbatim.",
       "",
-      `## 2. Fold conversation & continue ${tag(showFoldOption)}`,
-      "- Available in: cold-cache dialog + `/fold-conversation`.",
+      `## 2. Fold conversation & continue ${tag(showFoldOption)} · auto-fold before compact: ${autoFold ? "on" : "off"}`,
+      "- Available in: cold-cache dialog, `/fold-conversation`, and automatically at Pi's compaction threshold (`/cache-guard autofold on|off`).",
       "- Same session, non-destructive (original outputs stay untouched in the session JSONL).",
       "- Replaces older tool outputs with deterministic 1-line `(not in context)` placeholders and removes older thinking blocks.",
       "- Protects the last 2 user turns (or last 4 tool results in long single-turn sessions) and all error outputs (`isError: true`).",
@@ -540,6 +559,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     const historyItem = "◷ History · View cache hits, misses & costs across sessions"
     const budgetItem = `Cold-send budget · ${formatUsd(budget)}${budget === 0 ? " (always ask)" : ""} (edit amount)`
     const foldOptItem = `Dialog · Fold conversation · ${showFoldOption ? "on (hide)" : "off (show)"}`
+    const autoFoldItem = `Auto-fold before compact · ${autoFold ? "on (turn off)" : "off (turn on)"}`
     const transferOptItem = `Dialog · Session transfer · ${showTransferOption ? "on (hide)" : "off (show)"}`
     const handoffOptItem = `Dialog · Saved handoff · ${showHandoffOption ? "on (hide)" : "off (show)"}`
     const handoffItem = `Automatic handoff · ${autoHandoff ? `on (turn off)${handoffPause() ? ` · ${handoffPause()}` : ""}` : "off (turn on)"}`
@@ -554,6 +574,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
       historyItem,
       budgetItem,
       foldOptItem,
+      autoFoldItem,
       transferOptItem,
       handoffOptItem,
       handoffItem,
@@ -565,6 +586,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     else if (picked === historyItem) await showHistory(ctx)
     else if (picked === budgetItem) await editBudget(ctx)
     else if (picked === foldOptItem) setFoldOption(ctx, !showFoldOption)
+    else if (picked === autoFoldItem) setAutoFold(ctx, !autoFold)
     else if (picked === transferOptItem) setTransferOption(ctx, !showTransferOption)
     else if (picked === handoffOptItem) setHandoffOption(ctx, !showHandoffOption)
     else if (picked === handoffItem) setHandoff(ctx, !autoHandoff)
@@ -576,7 +598,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
   }
 
   pi.registerCommand("cache-guard", {
-    description: "Cache guard settings: variants | info | history [filter] | budget <usd> | fold on|off | transfer on|off | handoff on|off|show|hide|threshold <usd> | above, below, corner, footer, off",
+    description: "Cache guard settings: variants | info | history [filter] | budget <usd> | fold on|off | autofold on|off | transfer on|off | handoff on|off|show|hide|threshold <usd> | above, below, corner, footer, off",
     getArgumentCompletions: (prefix) => {
       const [first = "", second] = prefix.trimStart().split(/\s+/, 2)
       if (second !== undefined || /\s$/.test(prefix)) {
@@ -590,6 +612,15 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
             { value: "handoff show", label: "show", description: "show saved handoff option in cold-cache dialog" },
             { value: "handoff hide", label: "hide", description: "hide saved handoff option in cold-cache dialog" },
             { value: "handoff threshold", label: "threshold", description: `estimated current-context cold prompt/cache USD threshold (now ${formatUsd(handoffThreshold)})` },
+          ].filter((item) => item.label.startsWith(typed))
+          return items.length ? items : null
+        }
+        if (first === "autofold") {
+          if (/^autofold\s+\S+\s/.test(prefix.trimStart())) return null
+          const typed = (second ?? "").toLowerCase()
+          const items = [
+            { value: "autofold on", label: "on", description: "automatically fold older tool outputs before Pi auto-compaction (default)" },
+            { value: "autofold off", label: "off", description: "disable automatic folding before compaction" },
           ].filter((item) => item.label.startsWith(typed))
           return items.length ? items : null
         }
@@ -616,6 +647,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
         { value: "history", label: "history", description: "view cache hits, misses & costs across all Pi sessions" },
         { value: "budget", label: "budget", description: `cost limit before asking (now ${describeBudget(budget)})` },
         { value: "fold", label: "fold", description: `cold-cache Fold option (${showFoldOption ? "shown" : "hidden"})` },
+        { value: "autofold", label: "autofold", description: `auto-fold before compaction (${autoFold ? "on" : "off"})` },
         { value: "transfer", label: "transfer", description: `cold-cache Transfer option (${showTransferOption ? "shown" : "hidden"})` },
         { value: "handoff", label: "handoff", description: `automatic handoff (${describeHandoff()}) · dialog: ${showHandoffOption ? "shown" : "hidden"}` },
         ...PLACEMENTS.map((p) => ({ value: p, label: p, description: PLACEMENT_HELP[p] })),
@@ -628,6 +660,12 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
       if (first === "variants") return showVariants(ctx)
       if (first === "info") return showInfo(ctx)
       if (first === "history") return showHistory(ctx, rest.join(" "))
+      if (first === "autofold") {
+        if (rest.length === 0) return showSettings(ctx)
+        if (rest.length === 1 && (rest[0] === "on" || rest[0] === "off")) return setAutoFold(ctx, rest[0] === "on")
+        ctx.ui.notify("Use: /cache-guard autofold on | off.", "error")
+        return
+      }
       if (first === "fold") {
         if (rest.length === 0) return showSettings(ctx)
         if (rest.length === 1 && (rest[0] === "on" || rest[0] === "off")) return setFoldOption(ctx, rest[0] === "on")

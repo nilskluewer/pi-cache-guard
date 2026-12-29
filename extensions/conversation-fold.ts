@@ -1,5 +1,15 @@
 import type { Api, Model } from "@earendil-works/pi-ai"
-import { estimateTokens, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent"
+import {
+  DEFAULT_COMPACTION_SETTINGS,
+  calculateContextTokens,
+  estimateTokens,
+  shouldCompact,
+  type ContextEditEntryDraft,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type SessionEntry,
+  type TurnEndEvent,
+} from "@earendil-works/pi-coding-agent"
 import { Text } from "@earendil-works/pi-tui"
 
 import { coldCost, formatTokens, formatUsd, getRetention, type Retention } from "./cache-guard-logic.ts"
@@ -15,6 +25,7 @@ export const DEFAULT_MIN_FOLD_SAVINGS_TOKENS = 2_000
 export interface FoldRecord {
   version: 1
   createdAt: string
+  source?: "manual" | "dialog" | "auto"
   /** Frozen deterministic placeholder text keyed by toolCallId so subsequent turns stay cache-identical. */
   toolResults: Record<string, string>
   /** Assistant message keys whose thinking blocks are omitted on subsequent turns. */
@@ -27,10 +38,13 @@ export interface FoldRecord {
 export interface ActiveFoldState {
   toolResults: Map<string, string>
   thinkingKeys: Set<string>
+  editedEntryIds: Set<string>
 }
 
 export interface FoldPlan {
   record: FoldRecord
+  /** Native Pi context_edit drafts for boundary hooks (turn_end auto-fold) so Pi's projection and compaction see folded sizes. */
+  contextEdits: ContextEditEntryDraft[]
   savedTokens: number
   foldedTokens: number
   foldedCostUsd: number
@@ -47,6 +61,8 @@ export interface FoldPlanInput {
   protectedUserTurns?: number
   protectedTailToolResults?: number
   minSavingsTokens?: number
+  /** When true, also emit context_edit drafts for entries folded only via the context hook so Pi's projection reflects them. */
+  forContextEdits?: boolean
 }
 
 type ToolCallMeta = { name: string; args: Record<string, any> }
@@ -151,11 +167,16 @@ function extractToolCallId(message: Record<string, any> | undefined): string | u
   return undefined
 }
 
-/** Rebuild the branch's active fold map from custom entries after the latest compaction. */
+/** Rebuild the branch's active fold map from custom and context_edit entries after the latest compaction. */
 export function collectActiveFoldState(branch: readonly SessionEntry[]): ActiveFoldState {
   const toolResults = new Map<string, string>()
   const thinkingKeys = new Set<string>()
+  const editedEntryIds = new Set<string>()
   for (const entry of sliceAfterLastCompaction(branch)) {
+    if (entry.type === "context_edit" && typeof (entry as any).targetId === "string" && (entry as any).targetId) {
+      editedEntryIds.add((entry as any).targetId)
+      continue
+    }
     if (entry.type !== "custom" || entry.customType !== FOLD_ENTRY_TYPE) continue
     const data = (entry as any).data as Partial<FoldRecord> | undefined
     if (!data || typeof data !== "object") continue
@@ -170,7 +191,7 @@ export function collectActiveFoldState(branch: readonly SessionEntry[]): ActiveF
       }
     }
   }
-  return { toolResults, thinkingKeys }
+  return { toolResults, thinkingKeys, editedEntryIds }
 }
 
 /**
@@ -227,35 +248,61 @@ export function planConversationFold(
 
   const newToolResults: Record<string, string> = {}
   const newThinkingKeys: string[] = []
+  const contextEdits: ContextEditEntryDraft[] = []
   let rawSavedTokens = 0
 
   for (let i = 0; i < cutoffIndex; i++) {
     const entry = active[i]
     if (entry.type !== "message" || !entry.message) continue
+    const entryId = typeof entry.id === "string" && entry.id ? entry.id : undefined
+    if (entryId && existing.editedEntryIds.has(entryId)) continue
     const msg = entry.message as Record<string, any>
 
     if (msg.role === "toolResult") {
       if (msg.isError) continue
       const id = extractToolCallId(msg)
-      if (!id || existing.toolResults.has(id) || id in newToolResults) continue
+      if (!id || id in newToolResults) continue
+      const existingPlaceholder = existing.toolResults.get(id)
+      if (existingPlaceholder && !input.forContextEdits) continue
       const origTokens = estimateTokens(msg as any)
       if (origTokens < DEFAULT_MIN_RESULT_TOKENS) continue
-      const hint = formatToolHint(typeof msg.toolName === "string" ? msg.toolName : "", toolCalls.get(id))
-      const placeholder = `[folded by cache-guard · ~${formatTokens(origTokens)} tokens · ${hint} (not in context — re-read file or inspect session file if needed)]`
+      const placeholder = existingPlaceholder ?? (() => {
+        const hint = formatToolHint(typeof msg.toolName === "string" ? msg.toolName : "", toolCalls.get(id))
+        return `[folded by cache-guard · ~${formatTokens(origTokens)} tokens · ${hint} (not in context — re-read file or inspect session file if needed)]`
+      })()
       const placeholderTokens = Math.ceil(placeholder.length / 4)
       const netSaved = origTokens - placeholderTokens
       if (netSaved < DEFAULT_MIN_NET_ITEM_SAVINGS) continue
       newToolResults[id] = placeholder
+      if (entryId) {
+        contextEdits.push({
+          type: "context_edit",
+          targetId: entryId,
+          replacement: { content: [{ type: "text", text: placeholder }] },
+        })
+      }
       rawSavedTokens += netSaved
       continue
     }
 
     if (allowThinkingFold && msg.role === "assistant") {
       const key = assistantThinkingKey(msg)
-      if (!key || existing.thinkingKeys.has(key) || newThinkingKeys.includes(key)) continue
+      if (!key || newThinkingKeys.includes(key)) continue
+      if (existing.thinkingKeys.has(key) && !input.forContextEdits) continue
       const thinkingTokens = estimateThinkingTokens(msg)
       if (thinkingTokens < DEFAULT_MIN_NET_ITEM_SAVINGS) continue
+      const nonThinking = Array.isArray(msg.content)
+        ? msg.content.filter((block: any) => !block || block.type !== "thinking")
+        : []
+      if (nonThinking.length === 0 || nonThinking.length === msg.content.length) continue
       newThinkingKeys.push(key)
+      if (entryId) {
+        contextEdits.push({
+          type: "context_edit",
+          targetId: entryId,
+          replacement: { content: nonThinking },
+        })
+      }
       rawSavedTokens += thinkingTokens
     }
   }
@@ -284,6 +331,7 @@ export function planConversationFold(
 
   return {
     record,
+    contextEdits,
     savedTokens,
     foldedTokens,
     foldedCostUsd,
@@ -344,17 +392,138 @@ export function applyFoldToMessages<T extends Record<string, any>>(
   return changed ? next : undefined
 }
 
+/** Resolve Pi's effective compaction settings for a model (model override -> ordinary setting -> default). */
+export function resolveCompactionSettings(
+  model: Pick<Model<Api>, "provider" | "id">,
+  piSettings: Record<string, any> | undefined,
+): { enabled: boolean; reserveTokens: number; keepRecentTokens: number } {
+  const compaction = piSettings?.compaction
+  const enabled = typeof compaction?.enabled === "boolean" ? compaction.enabled : DEFAULT_COMPACTION_SETTINGS.enabled
+  const modelKey = `${model.provider}/${model.id}`
+  const override = compaction?.modelOverrides?.[modelKey]
+  const pickTokenSetting = (field: "reserveTokens" | "keepRecentTokens"): number => {
+    const ov = override?.[field]
+    if (typeof ov === "number" && Number.isSafeInteger(ov) && ov >= 0) return ov
+    const ord = compaction?.[field]
+    if (typeof ord === "number" && Number.isSafeInteger(ord) && ord >= 0) return ord
+    return DEFAULT_COMPACTION_SETTINGS[field]
+  }
+  return {
+    enabled,
+    reserveTokens: pickTokenSetting("reserveTokens"),
+    keepRecentTokens: pickTokenSetting("keepRecentTokens"),
+  }
+}
+
+/** Estimate projected context tokens at a turn boundary without trusting pre-edit assistant usage. */
+export function estimateBoundaryContextTokens(event: Pick<TurnEndEvent, "context">): number {
+  const entries = event.context?.contextEntries ?? []
+  const messages = event.context?.contextMessages ?? []
+  let latestEditIndex = -1
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i]?.sourceEntry?.type === "context_edit") latestEditIndex = i
+  }
+  let usageIndex = -1
+  let usageTokens = 0
+  for (let i = entries.length - 1; i > latestEditIndex; i--) {
+    for (const msg of entries[i]?.messages ?? []) {
+      const assistant = msg as Record<string, any>
+      if (
+        assistant.role === "assistant" &&
+        assistant.stopReason !== "aborted" &&
+        assistant.stopReason !== "error" &&
+        assistant.usage
+      ) {
+        const total = calculateContextTokens(assistant.usage)
+        if (total > 0) {
+          usageIndex = i
+          usageTokens = total
+          break
+        }
+      }
+    }
+    if (usageIndex >= 0) break
+  }
+  if (usageIndex >= 0) {
+    let trailing = 0
+    for (let i = usageIndex + 1; i < entries.length; i++) {
+      for (const msg of entries[i]?.messages ?? []) trailing += estimateTokens(msg as any)
+    }
+    return usageTokens + trailing
+  }
+  return messages.reduce((sum, msg) => sum + estimateTokens(msg as any), 0)
+}
+
+export interface ConversationFolderOptions {
+  onApplied?: () => void
+  isAutoFoldEnabled?: () => boolean
+}
+
 export interface ConversationFolder {
   plan(ctx: ExtensionContext, input: FoldPlanInput): FoldPlan | undefined
   apply(ctx: ExtensionContext, plan: FoldPlan): void
   getActiveState(ctx: ExtensionContext): ActiveFoldState
 }
 
-export function registerConversationFold(pi: ExtensionAPI, onApplied?: () => void): ConversationFolder {
+export function registerConversationFold(
+  pi: ExtensionAPI,
+  options?: (() => void) | ConversationFolderOptions,
+): ConversationFolder {
+  const resolved: ConversationFolderOptions = typeof options === "function" ? { onApplied: options } : (options ?? {})
+  const onApplied = resolved.onApplied
+  const isAutoFoldEnabled = resolved.isAutoFoldEnabled ?? (() => false)
+
   pi.on("context", (event, ctx) => {
     const state = collectActiveFoldState(ctx.sessionManager.getBranch())
     const folded = applyFoldToMessages(event.messages as readonly Record<string, any>[], state)
     return folded ? { messages: folded as any } : undefined
+  })
+
+  // Act as a lossless first-tier defense right before Pi's threshold auto-compaction:
+  // native context_edit entries shrink Pi's projected context so auto-compaction only
+  // runs if folding is not enough to bring tokens back below the compaction threshold.
+  pi.on("turn_end", (event, ctx) => {
+    if (!isAutoFoldEnabled() || event.outcome !== "completed") return undefined
+    const model = ctx.model
+    if (!model || !model.contextWindow || model.contextWindow <= 0) return undefined
+    const compactionSettings = resolveCompactionSettings(model, pi.getSettings?.() as Record<string, any> | undefined)
+    if (!compactionSettings.enabled) return undefined
+
+    const contextTokens = estimateBoundaryContextTokens(event)
+    if (!shouldCompact(contextTokens, model.contextWindow, compactionSettings)) return undefined
+
+    const retention = getRetention()
+    const plan = planConversationFold(ctx.sessionManager.getBranch(), {
+      model,
+      retention,
+      tokens: contextTokens,
+      coldCostUsd: coldCost(model, contextTokens, retention),
+      minSavingsTokens: DEFAULT_MIN_FOLD_SAVINGS_TOKENS,
+      forContextEdits: true,
+    })
+    if (!plan || plan.contextEdits.length === 0) return undefined
+
+    const autoRecord: FoldRecord = { ...plan.record, source: "auto" }
+    onApplied?.()
+    if (ctx.hasUI) {
+      const detail = [
+        plan.toolResultCount ? `${plan.toolResultCount} tool output${plan.toolResultCount === 1 ? "" : "s"}` : undefined,
+        plan.thinkingCount ? `${plan.thinkingCount} thinking block${plan.thinkingCount === 1 ? "" : "s"}` : undefined,
+      ]
+        .filter(Boolean)
+        .join(" and ")
+      ctx.ui.notify(
+        `Auto-folded ${detail} before compaction (-~${formatTokens(plan.savedTokens)} tokens). Originals remain in the session file.`,
+        "info",
+      )
+    }
+    return {
+      entries: [
+        ...event.entries,
+        ...plan.contextEdits,
+        { type: "custom", customType: FOLD_ENTRY_TYPE, data: autoRecord },
+      ],
+    }
   })
 
   pi.registerEntryRenderer?.(FOLD_ENTRY_TYPE, (entry, _options, theme) => {
@@ -366,7 +535,8 @@ export function registerConversationFold(pi: ExtensionAPI, onApplied?: () => voi
       ? ` (-~${formatTokens(data.savedTokensEstimate)} tokens)`
       : ""
     const detail = parts.length ? parts.join(" & ") : "older outputs"
-    return new Text(theme.fg("dim", `↪ Folded ${detail}${saved} · originals preserved in session file`), 0, 0)
+    const verb = data.source === "auto" ? "Auto-folded" : "Folded"
+    return new Text(theme.fg("dim", `↪ ${verb} ${detail}${saved} · originals preserved in session file`), 0, 0)
   })
 
   const apply = (_ctx: ExtensionContext, plan: FoldPlan) => {

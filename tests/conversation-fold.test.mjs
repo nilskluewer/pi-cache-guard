@@ -7,6 +7,7 @@ import {
   applyFoldToMessages,
   collectActiveFoldState,
   planConversationFold,
+  resolveCompactionSettings,
 } from "../extensions/conversation-fold.ts"
 import { coldCost } from "../extensions/cache-guard-logic.ts"
 
@@ -251,4 +252,58 @@ test("summarizes codemode tool calls by invoked tools instead of raw first line"
   })
   assert.ok(plan)
   assert.match(plan.record.toolResults.tc_cm, /codemode \(web_fetch, read ×2, bash\)/)
+})
+
+test("resolveCompactionSettings respects defaults, ordinary values, model overrides, and enabled flag", () => {
+  const m = { provider: "google-vertex", id: "gemini-4-neon" }
+  assert.deepEqual(resolveCompactionSettings(m, undefined), {
+    enabled: true,
+    reserveTokens: 16384,
+    keepRecentTokens: 20000,
+  })
+  assert.deepEqual(
+    resolveCompactionSettings(m, {
+      compaction: {
+        enabled: true,
+        reserveTokens: 24000,
+        modelOverrides: { "google-vertex/gemini-4-neon": { reserveTokens: 32000 } },
+      },
+    }),
+    { enabled: true, reserveTokens: 32000, keepRecentTokens: 20000 },
+  )
+  assert.equal(resolveCompactionSettings(m, { compaction: { enabled: false } }).enabled, false)
+})
+
+test("planConversationFold emits native contextEdits and skips already context_edit-folded entries", () => {
+  const manager = SessionManager.inMemory("/repo")
+  const bigRead = "const x = 1;\n".repeat(1200)
+  appendTurn(manager, {
+    user: "Turn 1",
+    toolCalls: [{ type: "toolCall", id: "tc_edit_1", name: "read", arguments: { path: "src/a.ts" } }],
+    toolResults: [{ toolCallId: "tc_edit_1", toolName: "read", isError: false, content: [{ type: "text", text: bigRead }] }],
+    reply: "Done 1",
+    ts: 1000,
+  })
+  appendTurn(manager, { user: "Turn 2", reply: "Done 2", ts: 2000 })
+  appendTurn(manager, { user: "Turn 3", reply: "Done 3", ts: 3000 })
+
+  const plan = planConversationFold(manager.getBranch(), {
+    model,
+    retention: "short",
+    tokens: 30_000,
+    coldCostUsd: coldCost(model, 30_000, "short"),
+  })
+  assert.ok(plan)
+  assert.equal(plan.contextEdits.length, 1)
+  const targetId = plan.contextEdits[0].targetId
+
+  manager.appendContextEdit(targetId, plan.contextEdits[0].replacement)
+  const second = planConversationFold(manager.getBranch(), {
+    model,
+    retention: "short",
+    tokens: 30_000,
+    coldCostUsd: coldCost(model, 30_000, "short"),
+    forContextEdits: true,
+  })
+  assert.equal(second, undefined, "already context_edit-folded entry must not be re-folded")
 })

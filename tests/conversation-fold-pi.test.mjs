@@ -16,7 +16,15 @@ import {
 import cacheGuardExtension from "../extensions/cache-guard.ts"
 import { FOLD_ENTRY_TYPE } from "../extensions/conversation-fold.ts"
 
-async function createFoldRuntime(t, { pick = () => undefined } = {}) {
+async function createFoldRuntime(t, {
+  pick = () => undefined,
+  compaction = { enabled: false },
+  contextWindow = 200_000,
+  initialTotalTokens = 120_000,
+  initialTimestamp = 0,
+  responseTotalTokens = 80_014,
+  cacheGuardSettings = { budgetUsd: 0, placement: "off" },
+} = {}) {
   const root = mkdtempSync(join(tmpdir(), "fold-real-pi-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const cwd = join(root, "workspace")
@@ -31,14 +39,14 @@ async function createFoldRuntime(t, { pick = () => undefined } = {}) {
     else process.env.PI_CODING_AGENT_DIR = oldAgentDir
   })
 
-  writeFileSync(join(agentDir, "cache-guard.json"), JSON.stringify({ budgetUsd: 0, placement: "off" }))
+  writeFileSync(join(agentDir, "cache-guard.json"), JSON.stringify(cacheGuardSettings))
 
   const requests = []
   const errors = []
   const notes = []
   const dialogs = []
   const settings = SettingsManager.inMemory({
-    compaction: { enabled: false },
+    compaction,
     retry: { enabled: false },
     cacheWarming: { enabled: false },
   })
@@ -60,7 +68,7 @@ async function createFoldRuntime(t, { pick = () => undefined } = {}) {
         name: "Claude Sonnet 5.5",
         reasoning: true,
         input: ["text"],
-        contextWindow: 200_000,
+        contextWindow,
         maxTokens: 1000,
         promptCache: { short: 300, long: 300 },
         cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
@@ -80,9 +88,9 @@ async function createFoldRuntime(t, { pick = () => undefined } = {}) {
         usage: {
           input: 10,
           output: 4,
-          cacheRead: 80_000,
+          cacheRead: Math.max(0, responseTotalTokens - 14),
           cacheWrite: 0,
-          totalTokens: 80_014,
+          totalTokens: responseTotalTokens,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
         },
       }
@@ -158,22 +166,22 @@ async function createFoldRuntime(t, { pick = () => undefined } = {}) {
     stopReason: "stop",
   })
 
-  // Turn 3 (latest — protected, with expired cache hit timestamp 0)
+  // Turn 3 (latest — protected)
   manager.appendMessage({ role: "user", content: "Ready for next step", timestamp: 9 })
   manager.appendMessage({
     role: "assistant",
     provider,
     api: model.api,
     model: model.id,
-    timestamp: 0, // Expired prompt cache
+    timestamp: initialTimestamp,
     content: [{ type: "text", text: "Standing by." }],
     stopReason: "stop",
     usage: {
       input: 0,
       output: 0,
-      cacheRead: 120_000,
+      cacheRead: initialTotalTokens,
       cacheWrite: 0,
-      totalTokens: 120_000,
+      totalTokens: initialTotalTokens,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
   })
@@ -284,4 +292,59 @@ test("hiding fold and transfer options in settings removes them from the cold-ca
   assert.equal(choices.some((c) => c.startsWith("Fold conversation")), false, "Fold option must be hidden")
   assert.equal(choices.some((c) => c.startsWith("Transfer to new session")), false, "Transfer option must be hidden")
   assert.ok(choices.some((c) => c.startsWith("Continue with")), "Continue stays visible")
+})
+
+test("auto-fold emits native context_edit entries at Pi compaction threshold and avoids auto-compaction", { timeout: 15000 }, async (t) => {
+  // Context window 30k, reserve 10k -> compaction threshold 20k.
+  // Start below threshold (15k) so only the new response (25k) crosses 20k.
+  const h = await createFoldRuntime(t, {
+    compaction: { enabled: true, reserveTokens: 10_000, keepRecentTokens: 4_000 },
+    contextWindow: 30_000,
+    initialTotalTokens: 15_000,
+    initialTimestamp: Date.now() - 1000,
+    responseTotalTokens: 25_000,
+    cacheGuardSettings: { budgetUsd: 10, placement: "off", autoFold: true },
+  })
+
+  await h.runtime.session.prompt("Push context above 20k threshold")
+  assert.deepEqual(h.errors, [])
+
+  const branch = h.manager.getBranch()
+  const contextEdits = branch.filter((e) => e.type === "context_edit")
+  const compactions = branch.filter((e) => e.type === "compaction")
+  const foldEntries = branch.filter((e) => e.type === "custom" && e.customType === FOLD_ENTRY_TYPE)
+
+  assert.equal(contextEdits.length, 1, "expected 1 native context_edit for tc_old")
+  assert.equal(compactions.length, 0, "auto-fold should drop projected tokens below threshold and prevent auto-compaction")
+  assert.equal(foldEntries.length, 1)
+  assert.equal(foldEntries[0].data.source, "auto")
+  assert.equal(h.requests.length, 1, "no extra LLM summarization call for compaction")
+  assert.ok(h.notes.some((n) => n.text.includes("Auto-folded 1 tool output before compaction")))
+
+  // Follow-up turn must receive the natively folded placeholder while raw text remains in JSONL.
+  await h.runtime.session.prompt("Verify projected context")
+  assert.equal(h.requests.length, 2)
+  const sentOld = h.requests[1].messages.find((m) => m.role === "toolResult" && m.toolCallId === "tc_old")
+  assert.ok(sentOld)
+  assert.match(sentOld.content[0].text, /folded by cache-guard/)
+  assert.ok(readFileSync(h.sessionFile, "utf8").includes("ORIGINAL_SECRET_LINE_MARKER_42"))
+})
+
+test("auto-fold does nothing below compaction threshold and respects /cache-guard autofold off", { timeout: 15000 }, async (t) => {
+  const h = await createFoldRuntime(t, {
+    compaction: { enabled: true, reserveTokens: 10_000, keepRecentTokens: 4_000 },
+    contextWindow: 30_000,
+    initialTotalTokens: 15_000,
+    initialTimestamp: Date.now() - 1000,
+    responseTotalTokens: 16_000,
+    cacheGuardSettings: { budgetUsd: 10, placement: "off", autoFold: true },
+  })
+
+  // Below threshold (16k <= 20k): must NOT fold and break warm cache.
+  await h.runtime.session.prompt("Stay under threshold")
+  assert.equal(h.manager.getBranch().filter((e) => e.type === "context_edit").length, 0)
+
+  // Turn autofold off via CLI and verify persistence.
+  await h.runtime.session.prompt("/cache-guard autofold off")
+  assert.ok(h.notes.some((n) => n.text.includes("Auto-fold before compaction: off")))
 })
