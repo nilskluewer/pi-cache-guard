@@ -15,6 +15,7 @@ export type CacheEstimate = {
 }
 const MINUTE = 60_000, BUCKET = 5 * MINUTE, LIMIT = 256, IMPLICIT_READ_MIN = 64
 export const OBSERVATION_RETENTION_MS = 30 * 24 * 60 * MINUTE
+export const VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT = Date.UTC(2027, 0, 12)
 const routes: Record<string, string> = {
   "claude-opus-5.5": "anthropic-messages", "claude-sonnet-5.5": "anthropic-messages", "claude-haiku-5.5": "anthropic-messages",
   "gpt-6.1-sol": "openai-responses", "gpt-6-luna": "openai-responses",
@@ -27,19 +28,37 @@ const providerRoutes: Record<string, Record<string, string>> = {
   },
   "openai-codex": { "gpt-6.1-sol": "openai-codex-responses", "gpt-6-luna": "openai-codex-responses" },
   openai: { "gpt-6.1-sol": "openai-responses", "gpt-6-luna": "openai-responses" },
+  "google-vertex": {
+    "gemini-3.8-flash": "google-vertex",
+    "gemini-4-argon": "google-vertex",
+    "gemini-4-carbon": "google-vertex",
+    "gemini-4-hydrogen": "google-vertex",
+    "gemini-4-neon": "google-vertex",
+    "gemini-helium": "google-vertex",
+  },
+}
+export function isVertexGemini4CacheWriteModel(model: Pick<CacheModel, "provider" | "id" | "api">): boolean {
+  return model.provider === "google-vertex" && model.api === "google-vertex"
+    && (model.id.startsWith("gemini-4-") || model.id === "gemini-helium")
 }
 export function isSupportedCacheModel(model: CacheModel): boolean {
   if (!model || !Object.hasOwn(providerRoutes, model.provider)) return false
   const allowed = providerRoutes[model.provider]
   return Object.hasOwn(allowed, model.id) && allowed[model.id] === model.api
 }
-export function getSeedEstimate(model: CacheModel, retention: Retention): CacheEstimate {
+export function getSeedEstimate(model: CacheModel, retention: Retention, now = Date.now()): CacheEstimate {
   if (!isSupportedCacheModel(model)) return { source: "unknown" }
   if (model.api === "anthropic-messages") return {
     ttlMs: retention === "long" && model.compat?.supportsLongCacheRetention !== false ? 60 * MINUTE : BUCKET,
     source: model.provider !== "github-copilot" || model.id === "claude-opus-5.5" ? "family" : "measured",
   }
   if (model.id === "gpt-6.1-sol") return { ttlMs: 30 * MINUTE, source: model.provider === "github-copilot" ? "measured" : "family" }
+  if (model.api === "google-vertex") {
+    if (isVertexGemini4CacheWriteModel(model) && now >= VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT) {
+      return { ttlMs: BUCKET, source: "family" }
+    }
+    return model.id === "gemini-3.8-flash" ? { source: "unknown", variable: true } : { source: "unknown" }
+  }
   // Conservative seed: reproduced hits at 15 min and misses at 18.5 min.
   if (model.id === "gemini-4-argon") return { ttlMs: 15 * MINUTE, source: "measured" }
   return model.id === "gemini-3.8-flash" ? { source: "unknown", variable: true } : { source: "unknown" }
@@ -54,6 +73,19 @@ const digest = (salt: string, value: unknown) => createHmac("sha256", salt).upda
 type Counters = { read?: number; write?: number; input?: number; conflict?: boolean }
 function counters(api: string, usage: unknown): Counters {
   if (!object(usage)) return {}
+  if (api === "google-vertex") {
+    const reads = [usage.cachedContentTokenCount, usage.cached_content_token_count].filter(count)
+    const write = [usage.cacheWriteTokenCount, usage.cachedContentWriteTokenCount, usage.cacheCreationTokenCount, usage.cache_write_token_count].find(count)
+    const input = [usage.promptTokenCount, usage.prompt_token_count].find(count)
+    // Vertex AI omits cachedContentTokenCount on zero-hit responses while reporting promptTokenCount.
+    const read = reads.length ? Math.max(...reads) : input !== undefined ? 0 : undefined
+    return {
+      ...(read !== undefined ? { read } : {}),
+      ...(write !== undefined ? { write } : {}),
+      ...(input !== undefined ? { input } : {}),
+      ...(new Set(reads).size > 1 ? { conflict: true } : {}),
+    }
+  }
   const details = api === "openai-responses" || api === "openai-codex-responses" ? usage.input_tokens_details : usage.prompt_tokens_details
   const reads = (api === "anthropic-messages" ? [usage.cache_read_input_tokens]
     : [details?.cached_tokens, usage.prompt_cache_hit_tokens, usage.cached_tokens]).filter(count)
@@ -75,8 +107,8 @@ function fingerprint(payload: unknown, salt: string): Prefix | undefined {
     if (!object(value)) throw new Error("non-JSON payload")
     const result: Record<string, any> = Object.create(null)
     for (const key of Object.keys(value).sort()) {
-      if (value[key] === undefined) continue
-      if (key === "cache_control") { controls.push(value[key]); continue }
+      if (value[key] === undefined || key === "abortSignal") continue
+      if (key === "cache_control" || key === "cacheControl") { controls.push(value[key]); continue }
       result[key] = clean(value[key], depth + 1)
     }
     return result
@@ -84,11 +116,19 @@ function fingerprint(payload: unknown, salt: string): Prefix | undefined {
   try {
     const p = clean(payload)
     if (JSON.stringify(p).length > 4_000_000) return
-    const input = p.messages ?? p.input
+    const input = p.messages ?? p.input ?? p.contents
     const messages = typeof input === "string" ? [input] : input
     if (!Array.isArray(messages) || !messages.length || messages.length > 4096) return
-    const settings = { ...p }
-    for (const field of ["tools", "system", "messages", "instructions", "input"]) delete settings[field]
+    const config = object(p.config) ? { ...p.config } : undefined
+    const tools = p.tools ?? config?.tools ?? null
+    const system = p.system ?? config?.systemInstruction ?? null
+    const instructions = p.instructions ?? null
+    if (config) {
+      delete config.tools
+      delete config.systemInstruction
+    }
+    const settings = { ...p, ...(config ? { config } : {}) }
+    for (const field of ["tools", "system", "messages", "instructions", "input", "contents"]) delete settings[field]
     // Session/account affinity must match within a trial, but cannot prevent
     // aggregate learning from independent sessions with otherwise equal settings.
     const affinity: Record<string, unknown> = {}
@@ -98,7 +138,7 @@ function fingerprint(payload: unknown, salt: string): Prefix | undefined {
     }
     // Cache controls affect retention but are not part of the prompt prefix.
     settings.cacheControls = [...new Set(controls.map(v => JSON.stringify(v)))].sort()
-    let chain = digest(salt, [p.tools ?? null, p.system ?? null, p.instructions ?? null])
+    let chain = digest(salt, [tools, system, instructions])
     const parts = [chain]
     for (const message of messages) { chain = digest(salt, [chain, message]); parts.push(chain) }
     return { settings: digest(salt, settings), affinity: digest(salt, affinity), parts }
@@ -161,8 +201,8 @@ function retentionCutoff(records: RecordEntry[], saved?: Iterable<SavedEstimate>
   if (saved) for (const s of saved) if (s.at !== undefined && s.at > maxAt) maxAt = s.at
   return maxAt >= OBSERVATION_RETENTION_MS ? maxAt - OBSERVATION_RETENTION_MS : undefined
 }
-function derive(records: RecordEntry[], model: CacheModel, retention: Retention, previous?: CacheEstimate): CacheEstimate {
-  const baseSeed = getSeedEstimate(model, retention)
+function derive(records: RecordEntry[], model: CacheModel, retention: Retention, previous?: CacheEstimate, now = Date.now()): CacheEstimate {
+  const baseSeed = getSeedEstimate(model, retention, now)
   // Logs rotate; a busy session must not erase a previously learned window.
   const seed: CacheEstimate = previous?.source === "learned" && previous.ttlMs !== undefined
     ? previous : previous?.variable && previous.ttlMs === undefined && baseSeed.ttlMs === undefined
@@ -351,6 +391,7 @@ export class CacheLearner {
       if (api === "anthropic-messages") usage = data.type === "message_start" ? data.message?.usage : data.type === "message_delta" ? data.usage : undefined
       else if (api === "openai-responses" || api === "openai-codex-responses") usage = data.response?.usage
       else if (api === "openai-completions") usage = data.usage ?? data.choices?.[0]?.usage
+      else if (api === "google-vertex") usage = data.usageMetadata ?? data.usage_metadata
       const next = counters(api, usage)
       const previous = r.usage
       r.usage = { ...previous, ...next }
@@ -400,11 +441,11 @@ export class CacheLearner {
     this.persist(record)
   }
   reset(): void { this.request = undefined; this.anchor = undefined }
-  estimate(model: CacheModel, retention: Retention): CacheEstimate {
+  estimate(model: CacheModel, retention: Retention, now = Date.now()): CacheEstimate {
     if (!isSupportedCacheModel(model)) return { source: "unknown" }
     const profile = this.latest.get(this.route(model, retention))
     const saved = profile ? this.saved.get(profile) : undefined
-    return derive(this.records.filter(r => r.profile === profile), model, retention, asEstimate(saved))
+    return derive(this.records.filter(r => r.profile === profile), model, retention, asEstimate(saved), now)
   }
   private persist(record: RecordEntry): void {
     let fd: number | undefined
@@ -433,7 +474,7 @@ export class CacheLearner {
       const estimates = profiles.map(profile => {
         const rs = this.records.filter(r => r.profile === profile), last = rs.at(-1), saved = this.saved.get(profile)
         if (!last) return saved!
-        const estimate: SavedEstimate = { profile, route: last.route, at: last.at, ...derive(rs, modelFor(last), last.retention, asEstimate(saved)) }
+        const estimate: SavedEstimate = { profile, route: last.route, at: last.at, ...derive(rs, modelFor(last), last.retention, asEstimate(saved), last.at) }
         this.saved.set(profile, estimate)
         return estimate
       })

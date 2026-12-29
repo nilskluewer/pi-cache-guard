@@ -1,6 +1,12 @@
 import type { Api, Model, Usage } from "@earendil-works/pi-ai"
 import { calculateCost } from "@earendil-works/pi-ai"
-import { getSeedEstimate } from "./cache-learning.ts"
+import {
+  VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT,
+  getSeedEstimate,
+  isVertexGemini4CacheWriteModel,
+} from "./cache-learning.ts"
+
+const VERTEX_GEMINI4_CACHE_WRITE_MULTIPLIER = 1.25
 
 export type Retention = "short" | "long"
 
@@ -38,9 +44,10 @@ export function resolveTtlMs(
   model: Pick<Model<Api>, "provider" | "id" | "api" | "promptCache" | "compat">,
   retention: Retention,
   hit: Pick<CacheHit, "cached"> | undefined,
+  now = Date.now(),
 ): number | undefined {
   if (!hit?.cached) return undefined
-  return getTtlMs(model, retention) ?? getSeedEstimate(model, retention).ttlMs
+  return getTtlMs(model, retention) ?? getSeedEstimate(model, retention, now).ttlMs
 }
 
 export function promptTokens(usage: Pick<Usage, "input" | "cacheRead" | "cacheWrite"> | undefined): number {
@@ -86,7 +93,7 @@ export function getCacheStatus(
   now: number,
   estimatedTtlMs?: number,
 ): CacheStatus {
-  const ttl = getTtlMs(model, retention) ?? estimatedTtlMs ?? resolveTtlMs(model, retention, hit)
+  const ttl = getTtlMs(model, retention) ?? estimatedTtlMs ?? resolveTtlMs(model, retention, hit, now)
   const implicitWrite = estimatedTtlMs !== undefined && model.api !== "anthropic-messages"
   if (ttl === undefined || !hit || (!hit.cached && !implicitWrite) || !Number.isFinite(hit.at)) return { state: "unknown" }
   // Prompt caches are per model: a model change always starts cold.
@@ -107,17 +114,39 @@ function emptyUsage(): Usage {
 }
 
 /** Price to send `tokens` of prompt without a cache hit, from Pi's model catalog. */
-export function coldCost(model: Model<Api>, tokens: number, retention: Retention): number {
+export function coldCost(model: Model<Api>, tokens: number, retention: Retention, now = Date.now()): number {
   const usage = emptyUsage()
   usage.totalTokens = tokens
-  if (model.cost.cacheWrite > 0) {
+  // Vertex AI bills Gemini 4 cache writes at 1.25x base input starting 2027-01-12;
+  // use the catalog rate once populated, falling back only while cacheWrite is 0.
+  const effectiveModel = model.cost.cacheWrite === 0
+    && now >= VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT
+    && isVertexGemini4CacheWriteModel(model)
+    ? {
+        ...model,
+        cost: {
+          ...model.cost,
+          cacheWrite: model.cost.input * VERTEX_GEMINI4_CACHE_WRITE_MULTIPLIER,
+          ...(model.cost.tiers ? {
+            tiers: model.cost.tiers.map(t => ({
+              ...t,
+              cacheWrite: t.cacheWrite > 0 ? t.cacheWrite : t.input * VERTEX_GEMINI4_CACHE_WRITE_MULTIPLIER,
+            })),
+          } : {}),
+        },
+      }
+    : model
+  if (effectiveModel.cost.cacheWrite > 0) {
     usage.cacheWrite = tokens
-    if (retention === "long" && model.api === "anthropic-messages" && model.compat?.supportsLongCacheRetention !== false) usage.cacheWrite1h = tokens
+    const supportsLong = (effectiveModel.compat as { supportsLongCacheRetention?: boolean } | undefined)?.supportsLongCacheRetention
+    const longWriteSupported = (effectiveModel.api === "anthropic-messages" && supportsLong !== false)
+      || (effectiveModel.api === "google-vertex" && supportsLong === true)
+    if (retention === "long" && longWriteSupported) usage.cacheWrite1h = tokens
   } else {
-    // Implicit caches (OpenAI, Gemini) bill a miss as normal input.
+    // Implicit caches without write surcharges bill a miss as normal input.
     usage.input = tokens
   }
-  return calculateCost(model, usage).total
+  return calculateCost(effectiveModel, usage).total
 }
 
 /** Price to send `tokens` of prompt with a full cache hit. */

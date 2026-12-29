@@ -3,7 +3,7 @@ import test from "node:test"
 import { mkdtempSync, rmSync, realpathSync, readFileSync, writeFileSync, statSync, chmodSync, symlinkSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { CacheLearner, OBSERVATION_RETENTION_MS, getSeedEstimate, isSupportedCacheModel } from "../extensions/cache-learning.ts"
+import { CacheLearner, OBSERVATION_RETENTION_MS, VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT, getSeedEstimate, isSupportedCacheModel } from "../extensions/cache-learning.ts"
 
 const M = 60_000
 const model = (id = "gpt-6-luna", api = "openai-responses") => ({ provider: "github-copilot", id, api })
@@ -434,4 +434,62 @@ test("observations and stale saved estimates older than 30 days are pruned on pe
   const restored = new CacheLearner(dir)
   // Stale learned estimate (>30d old) was pruned, reverting claude-haiku-5.5 to its 5m seed.
   assert.deepEqual(restored.estimate(claudeShort, "short"), { ttlMs: 5 * M, source: "measured" })
+})
+
+test("google-vertex Gemini 4 routes learn from usageMetadata and activate 5m seed on 2027-01-12", t => {
+  const { learner: l, dir } = fixture(t)
+  const neon = { provider: "google-vertex", id: "gemini-4-neon", api: "google-vertex" }
+  const flash = { provider: "google-vertex", id: "gemini-3.8-flash", api: "google-vertex" }
+  const before = VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT - 1
+  const after = VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT
+
+  for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"]) {
+    const m = { provider: "google-vertex", id, api: "google-vertex" }
+    assert.equal(isSupportedCacheModel(m), true)
+    assert.deepEqual(getSeedEstimate(m, "short", before), { source: "unknown" })
+    assert.deepEqual(getSeedEstimate(m, "short", after), { ttlMs: 5 * M, source: "family" })
+  }
+  assert.equal(isSupportedCacheModel(flash), true)
+  assert.deepEqual(getSeedEstimate(flash, "short", before), { source: "unknown", variable: true })
+  assert.deepEqual(getSeedEstimate(flash, "short", after), { source: "unknown", variable: true })
+
+  const vertexPayload = (tail = [], configExtra = {}) => ({
+    model: neon.id,
+    contents: [{ role: "user", parts: [{ text: "PRIVATE VERTEX PROMPT" }] }, ...tail],
+    config: {
+      systemInstruction: "PRIVATE SYSTEM",
+      tools: [{ functionDeclarations: [{ name: "lookup" }] }],
+      thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" },
+      abortSignal: new AbortController().signal,
+      ...configExtra,
+    },
+  })
+
+  // Turn 1: Vertex omits cachedContentTokenCount on a cold miss while reporting promptTokenCount.
+  l.begin(vertexPayload(), neon, "short", before - 60 * M)
+  l.observe("google-vertex", { usageMetadata: { promptTokenCount: 8000 } })
+  finish(l, neon)
+
+  // Three comparable hits at 8m intervals promote to the 10m bucket.
+  let tail = []
+  let at = before - 60 * M
+  for (let i = 1; i <= 3; i++) {
+    at += 8 * M
+    tail = [...tail, { role: "model", parts: [{ text: `reply ${i}` }] }, { role: "user", parts: [{ text: `follow ${i}` }] }]
+    l.begin(vertexPayload(tail), neon, "short", at)
+    l.observe("google-vertex", { usageMetadata: { promptTokenCount: 8000 + i * 200, cachedContentTokenCount: 7900 } })
+    finish(l, neon)
+  }
+  const est = l.estimate(neon, "short", before)
+  assert.equal(est.ttlMs, 10 * M)
+  assert.equal(est.source, "learned")
+
+  // Changing thinkingConfig or cacheControl changes settings and does not qualify against the previous anchor.
+  l.begin(vertexPayload(tail, { thinkingConfig: { includeThoughts: true, thinkingLevel: "LOW" } }), neon, "short", at + M)
+  l.observe("google-vertex", { usageMetadata: { promptTokenCount: 9000, cachedContentTokenCount: 0, cacheWriteTokenCount: 9000 } })
+  finish(l, neon)
+  const persisted = records(dir)
+  assert.equal(persisted.at(-1).qualified, false)
+  assert.equal(persisted.at(-1).write, 9000)
+  assert.doesNotMatch(JSON.stringify(persisted), /PRIVATE VERTEX|PRIVATE SYSTEM/)
 })

@@ -13,6 +13,7 @@ import {
   resolveTtlMs,
   warmCost,
 } from "../extensions/cache-guard-logic.ts"
+import { VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT } from "../extensions/cache-learning.ts"
 
 const opus = {
   provider: "github-copilot", id: "claude-opus-5.5", api: "anthropic-messages", name: "Claude Opus 5.5", contextWindow: 1_000_000,
@@ -83,6 +84,23 @@ test("prices cold and warm sends from the catalog", () => {
   assert.equal(coldCost({ ...opus, compat: { supportsLongCacheRetention: false } }, 1_000_000, "long").toFixed(2), "6.25")
   const tiered = { ...opus, cost: { ...opus.cost, tiers: [{ inputTokensAbove: 200_000, input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 }] } }
   assert.equal(coldCost(tiered, 1_000_000, "short").toFixed(2), "12.50")
+
+  // Vertex AI Gemini 4 cache writes transition from 1.0x to 1.25x on 2027-01-12.
+  const vertexNeon = {
+    provider: "google-vertex", id: "gemini-4-neon", api: "google-vertex", name: "Gemini 4 Neon", contextWindow: 1_000_000,
+    cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+  }
+  const before = VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT - 1
+  const after = VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT
+  assert.equal(coldCost(vertexNeon, 1_000_000, "short", before).toFixed(2), "3.00")
+  assert.equal(coldCost(vertexNeon, 1_000_000, "short", after).toFixed(2), "3.75")
+  assert.equal(coldCost(vertexNeon, 1_000_000, "long", after).toFixed(2), "3.75")
+  assert.equal(coldCost({ ...vertexNeon, compat: { supportsLongCacheRetention: true } }, 1_000_000, "long", after).toFixed(2), "6.00")
+  // Once Pi's catalog provides cacheWrite directly, catalog pricing wins.
+  assert.equal(coldCost({ ...vertexNeon, cost: { ...vertexNeon.cost, cacheWrite: 4.0 } }, 1_000_000, "short", after).toFixed(2), "4.00")
+  // Gemini 3.8 Flash is unaffected by Gemini 4 cache-write pricing.
+  const vertexFlash = { ...vertexNeon, id: "gemini-3.8-flash", cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 } }
+  assert.equal(coldCost(vertexFlash, 1_000_000, "short", after).toFixed(2), "1.50")
 })
 
 test("lists all supplied scoped models in scope order, with context-fit reasons", () => {

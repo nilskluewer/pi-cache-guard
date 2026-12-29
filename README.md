@@ -39,6 +39,8 @@ Without a valid declaration for the active tier, the explicit allowlist below su
 | Anthropic, including its subscription login | Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 | 5 min short / 60 min long; family estimates, independently learned on this route |
 | OpenAI Codex subscription or OpenAI API | GPT-6.1 Sol | 30-min family starting estimate, independently learned on each route |
 | OpenAI Codex subscription or OpenAI API | GPT-6 Luna | Unknown until enough comparable local observations exist |
+| Google Vertex AI | Gemini 4 (Argon, Carbon, Hydrogen, Neon, Helium) | Unknown until locally observed; 5-min minimum family seed from 2027-01-12 when undeclared |
+| Google Vertex AI | Gemini 3.8 Flash | Variable; no fixed initial countdown |
 
 Native Anthropic model IDs use `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`; Copilot uses the dotted `5.5` IDs. Native Codex uses the `openai-codex-responses` protocol. Names or protocol aliases outside the allowlist do not silently inherit a fallback timer. They can still use their own declared lifetime.
 
