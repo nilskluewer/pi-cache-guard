@@ -218,3 +218,37 @@ test("long single-turn session still folds older tool outputs while protecting t
   assert.ok(plan)
   assert.deepEqual(Object.keys(plan.record.toolResults).sort(), ["tc_1", "tc_2"])
 })
+
+test("summarizes codemode tool calls by invoked tools instead of raw first line", () => {
+  const manager = SessionManager.inMemory("/repo")
+  const bigOut = "payload line\n".repeat(1200)
+  const script = [
+    "// @options: {\"timeout_ms\": 60000}",
+    "const [a, b, c, d] = await Promise.allSettled([",
+    "  tools.web_fetch({ url: 'https://example.com' }),",
+    "  tools.read({ path: 'README.md' }),",
+    "  tools.read({ path: 'src/index.ts' }),",
+    "  tools.bash({ command: 'git status' }),",
+    "]);",
+    "return { a, b, c, d };",
+  ].join("\n")
+
+  appendTurn(manager, {
+    user: "Scout docs and repo",
+    toolCalls: [{ type: "toolCall", id: "tc_cm", name: "codemode", arguments: { code: script } }],
+    toolResults: [{ toolCallId: "tc_cm", toolName: "codemode", isError: false, content: [{ type: "text", text: bigOut }] }],
+    reply: "Scouted.",
+    ts: 1000,
+  })
+  appendTurn(manager, { user: "Follow up 1", reply: "Ack 1", ts: 2000 })
+  appendTurn(manager, { user: "Follow up 2", reply: "Ack 2", ts: 3000 })
+
+  const plan = planConversationFold(manager.getBranch(), {
+    model,
+    retention: "short",
+    tokens: 30_000,
+    coldCostUsd: coldCost(model, 30_000, "short"),
+  })
+  assert.ok(plan)
+  assert.match(plan.record.toolResults.tc_cm, /codemode \(web_fetch, read ×2, bash\)/)
+})

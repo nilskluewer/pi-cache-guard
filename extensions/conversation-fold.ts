@@ -80,6 +80,24 @@ function formatToolHint(toolName: string, meta?: ToolCallMeta): string {
     const hint = compactArg(args.pattern ?? args.path ?? "", 64)
     return hint ? `${low} "${hint}"` : low
   }
+  if (low === "codemode") {
+    const codeRaw = String(args.code ?? "")
+    const counts = new Map<string, number>()
+    for (const match of codeRaw.matchAll(/\btools\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?)\s*\(/g)) {
+      const tool = match[1]
+      counts.set(tool, (counts.get(tool) ?? 0) + 1)
+    }
+    if (counts.size) {
+      const items = [...counts.entries()].map(([tool, n]) => (n > 1 ? `${tool} ×${n}` : tool))
+      const shown = items.slice(0, 4).join(", ") + (items.length > 4 ? `, +${items.length - 4}` : "")
+      return `codemode (${shown})`
+    }
+    const firstLine = compactArg(
+      codeRaw.split(/\r?\n/).find((line) => line.trim() && !line.trim().startsWith("//")) ?? "",
+      64,
+    )
+    return firstLine ? `codemode "${firstLine}"` : "codemode"
+  }
   const firstArg = Object.values(args).find((v) => typeof v === "string" && v.trim())
   const hint = firstArg ? compactArg(firstArg, 64) : ""
   return hint ? `${name} "${hint}"` : name
