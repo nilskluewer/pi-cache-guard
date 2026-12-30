@@ -3,7 +3,7 @@ import { constants, openSync, closeSync, readFileSync, writeFileSync, fstatSync,
 import { join, resolve, parse } from "node:path"
 
 export type CacheModel = { provider: string; id: string; api: string; baseUrl?: string; compat?: object }
-function longRetention(model: CacheModel): boolean | undefined {
+export function longRetention(model: CacheModel): boolean | undefined {
   const compat = model.compat
   if (compat && "supportsLongCacheRetention" in compat && typeof compat.supportsLongCacheRetention === "boolean") {
     return compat.supportsLongCacheRetention

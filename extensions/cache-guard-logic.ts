@@ -1,6 +1,6 @@
 import type { Api, Model, Usage } from "@earendil-works/pi-ai"
 import { calculateCost } from "@earendil-works/pi-ai"
-import { getSeedEstimate } from "./cache-learning.ts"
+import { getSeedEstimate, longRetention } from "./cache-learning.ts"
 
 export type Retention = "short" | "long"
 
@@ -112,7 +112,7 @@ export function coldCost(model: Model<Api>, tokens: number, retention: Retention
   usage.totalTokens = tokens
   if (model.cost.cacheWrite > 0) {
     usage.cacheWrite = tokens
-    if (retention === "long" && model.api === "anthropic-messages" && model.compat?.supportsLongCacheRetention !== false) usage.cacheWrite1h = tokens
+    if (retention === "long" && model.api === "anthropic-messages" && longRetention(model) !== false) usage.cacheWrite1h = tokens
   } else {
     // Implicit caches (OpenAI, Gemini) bill a miss as normal input.
     usage.input = tokens
