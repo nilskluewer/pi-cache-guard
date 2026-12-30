@@ -85,7 +85,7 @@ test("prices cold and warm sends from the catalog", () => {
   const tiered = { ...opus, cost: { ...opus.cost, tiers: [{ inputTokensAbove: 200_000, input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 }] } }
   assert.equal(coldCost(tiered, 1_000_000, "short").toFixed(2), "12.50")
 
-  // Vertex AI Gemini 4 cache writes transition from 1.0x to 1.25x on 2027-01-12.
+  // Vertex AI cache writes transition from 1.0x to 1.25x on 2027-01-12 for Hydrogen and later models.
   const vertexNeon = {
     provider: "google-vertex", id: "gemini-4-neon", api: "google-vertex", name: "Gemini 4 Neon", contextWindow: 1_000_000,
     cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
@@ -96,9 +96,18 @@ test("prices cold and warm sends from the catalog", () => {
   assert.equal(coldCost(vertexNeon, 1_000_000, "short", after).toFixed(2), "3.75")
   assert.equal(coldCost(vertexNeon, 1_000_000, "long", after).toFixed(2), "3.75")
   assert.equal(coldCost({ ...vertexNeon, compat: { supportsLongCacheRetention: true } }, 1_000_000, "long", after).toFixed(2), "6.00")
+  const vertexHydrogen = { ...vertexNeon, id: "gemini-4-hydrogen", cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 } }
+  assert.equal(coldCost(vertexHydrogen, 1_000_000, "short", after).toFixed(2), "1.88")
+  const vertexHelium = { ...vertexNeon, id: "gemini-helium", cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 } }
+  assert.equal(coldCost(vertexHelium, 1_000_000, "short", after).toFixed(2), "1.88")
   // Once Pi's catalog provides cacheWrite directly, catalog pricing wins.
   assert.equal(coldCost({ ...vertexNeon, cost: { ...vertexNeon.cost, cacheWrite: 4.0 } }, 1_000_000, "short", after).toFixed(2), "4.00")
-  // Gemini 3.8 Flash is unaffected by Gemini 4 cache-write pricing.
+  // Argon, Carbon, and Gemini 3.8 Flash have no Vertex AI cache-write surcharge.
+  const vertexArgon = { ...vertexNeon, id: "gemini-4-argon", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 } }
+  const vertexCarbon = { ...vertexNeon, id: "gemini-4-carbon", cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 } }
+  assert.equal(coldCost(vertexArgon, 1_000_000, "short", after).toFixed(2), "4.00")
+  assert.equal(coldCost(vertexCarbon, 1_000_000, "short", after).toFixed(2), "4.00")
+  assert.equal(coldCost(vertexCarbon, 1_000_000, "long", after).toFixed(2), "4.00")
   const vertexFlash = { ...vertexNeon, id: "gemini-3.8-flash", cost: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 } }
   assert.equal(coldCost(vertexFlash, 1_000_000, "short", after).toFixed(2), "1.50")
 })

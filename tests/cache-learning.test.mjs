@@ -443,11 +443,17 @@ test("google-vertex Gemini 4 routes learn from usageMetadata and activate 5m see
   const before = VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT - 1
   const after = VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT
 
-  for (const id of ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"]) {
+  for (const id of ["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"]) {
     const m = { provider: "google-vertex", id, api: "google-vertex" }
     assert.equal(isSupportedCacheModel(m), true)
     assert.deepEqual(getSeedEstimate(m, "short", before), { source: "unknown" })
     assert.deepEqual(getSeedEstimate(m, "short", after), { ttlMs: 5 * M, source: "family" })
+  }
+  for (const id of ["gemini-4-argon", "gemini-4-carbon"]) {
+    const m = { provider: "google-vertex", id, api: "google-vertex" }
+    assert.equal(isSupportedCacheModel(m), true)
+    assert.deepEqual(getSeedEstimate(m, "short", before), { source: "unknown" })
+    assert.deepEqual(getSeedEstimate(m, "short", after), { source: "unknown" })
   }
   assert.equal(isSupportedCacheModel(flash), true)
   assert.deepEqual(getSeedEstimate(flash, "short", before), { source: "unknown", variable: true })

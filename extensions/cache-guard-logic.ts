@@ -117,8 +117,8 @@ function emptyUsage(): Usage {
 export function coldCost(model: Model<Api>, tokens: number, retention: Retention, now = Date.now()): number {
   const usage = emptyUsage()
   usage.totalTokens = tokens
-  // Vertex AI bills Gemini 4 cache writes at 1.25x base input starting 2027-01-12;
-  // use the catalog rate once populated, falling back only while cacheWrite is 0.
+  // Vertex AI bills cache writes at 1.25x base input starting 2027-01-12 for
+  // Gemini Hydrogen and later models; defer to the catalog rate once populated.
   const effectiveModel = model.cost.cacheWrite === 0
     && now >= VERTEX_GEMINI4_CACHE_WRITE_EFFECTIVE_AT
     && isVertexGemini4CacheWriteModel(model)

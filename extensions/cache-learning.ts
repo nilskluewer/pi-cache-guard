@@ -37,9 +37,14 @@ const providerRoutes: Record<string, Record<string, string>> = {
     "gemini-helium": "google-vertex",
   },
 }
+const VERTEX_GEMINI4_CACHE_WRITE_MODELS = new Set([
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-helium",
+])
 export function isVertexGemini4CacheWriteModel(model: Pick<CacheModel, "provider" | "id" | "api">): boolean {
   return model.provider === "google-vertex" && model.api === "google-vertex"
-    && (model.id.startsWith("gemini-4-") || model.id === "gemini-helium")
+    && VERTEX_GEMINI4_CACHE_WRITE_MODELS.has(model.id)
 }
 export function isSupportedCacheModel(model: CacheModel): boolean {
   if (!model || !Object.hasOwn(providerRoutes, model.provider)) return false
