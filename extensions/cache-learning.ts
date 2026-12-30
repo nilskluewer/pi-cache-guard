@@ -2,7 +2,15 @@ import { createHmac, randomBytes } from "node:crypto"
 import { constants, openSync, closeSync, readFileSync, writeFileSync, fstatSync, renameSync, unlinkSync, lstatSync, mkdirSync } from "node:fs"
 import { join, resolve, parse } from "node:path"
 
-export type CacheModel = { provider: string; id: string; api: string; baseUrl?: string; compat?: { supportsLongCacheRetention?: boolean } }
+export type CacheModel = { provider: string; id: string; api: string; baseUrl?: string; compat?: object }
+export function longRetention(model: CacheModel): boolean | undefined {
+  const compat = model.compat
+  if (compat && "supportsLongCacheRetention" in compat && typeof compat.supportsLongCacheRetention === "boolean") {
+    return compat.supportsLongCacheRetention
+  }
+  return undefined
+}
+
 type Retention = "short" | "long"
 export type CacheEstimate = {
   ttlMs?: number
@@ -36,7 +44,7 @@ export function isSupportedCacheModel(model: CacheModel): boolean {
 export function getSeedEstimate(model: CacheModel, retention: Retention): CacheEstimate {
   if (!isSupportedCacheModel(model)) return { source: "unknown" }
   if (model.api === "anthropic-messages") return {
-    ttlMs: retention === "long" && model.compat?.supportsLongCacheRetention !== false ? 60 * MINUTE : BUCKET,
+    ttlMs: retention === "long" && longRetention(model) !== false ? 60 * MINUTE : BUCKET,
     source: model.provider !== "github-copilot" || model.id === "claude-opus-5.5" ? "family" : "measured",
   }
   if (model.id === "gpt-6.1-sol") return { ttlMs: 30 * MINUTE, source: model.provider === "github-copilot" ? "measured" : "family" }
@@ -296,7 +304,7 @@ export class CacheLearner {
     try { if (safeDirectory(this.dir)) this.reload() } catch { /* unavailable storage */ }
   }
   private route(model: CacheModel, retention: Retention): string {
-    return digest(this.salt, [model.provider, model.api, model.id, model.baseUrl ?? null, retention, model.compat?.supportsLongCacheRetention !== false])
+    return digest(this.salt, [model.provider, model.api, model.id, model.baseUrl ?? null, retention, longRetention(model) !== false])
   }
   private reload(): void {
     try {
@@ -340,7 +348,7 @@ export class CacheLearner {
     const prefix = fingerprint(payload, this.salt)
     const profile = digest(this.salt, [this.route(model, retention), prefix?.settings ?? "invalid"])
     this.request = { model: { provider: model.provider, id: model.id, api: model.api, baseUrl: model.baseUrl,
-      compat: { supportsLongCacheRetention: model.compat?.supportsLongCacheRetention } }, retention, at, prefix, profile, usage: {}, previous: this.anchor }
+      compat: { supportsLongCacheRetention: longRetention(model) } }, retention, at, prefix, profile, usage: {}, previous: this.anchor }
     this.latest.set(this.route(model, retention), profile)
   }
   observe(api: string, data: unknown): void {
@@ -379,7 +387,7 @@ export class CacheLearner {
     const substantial = comparable && read !== undefined && read > 0 && (prior!.cacheable > 0 ? read >= prior!.cacheable * 0.95 : implicitHit)
     const record: RecordEntry = {
       v: 1, profile: r.profile, route: this.route(r.model, r.retention), provider: r.model.provider, model: r.model.id, api: r.model.api, retention: r.retention,
-      long: r.model.compat?.supportsLongCacheRetention !== false, at: r.at,
+      long: longRetention(r.model) !== false, at: r.at,
       outcome: read === undefined ? "unknown" : read > 0 ? "hit" : "miss",
       ...(read !== undefined ? { read } : {}), ...(write !== undefined ? { write } : {}),
       ...(count(elapsed) ? { elapsed } : {}), qualified: comparable && read !== undefined,

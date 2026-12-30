@@ -196,10 +196,10 @@ test("UI changes policy without changing budget/placement; threshold alone does 
   await h.emit("session_start")
   h.tick(240000)
   assert.equal(h.sent.length, 0)
-  h.ctx.ui.select = async (_title, options) => options.find((item) => item.startsWith("Automatic handoff ·"))
+  h.ctx.ui.select = async (_title, options) => options.find((item) => item.includes("Automatic handoff ·"))
   await h.command.handler("handoff", h.ctx)
   assert.equal(h.saved().autoHandoff, true)
-  h.ctx.ui.select = async (_title, options) => options.find((item) => item.startsWith("Handoff threshold ·"))
+  h.ctx.ui.select = async (_title, options) => options.find((item) => item.includes("Handoff threshold ·"))
   h.ctx.ui.input = async () => "12.50"
   await h.command.handler("handoff", h.ctx)
   assert.deepEqual(h.saved(), { budgetUsd: 0.75, placement: "below", autoHandoff: true, handoffColdCostThresholdUsd: 12.5 })
@@ -324,11 +324,11 @@ test("settings UI, completions, validation, persistence, and budget/placement pr
   assert.ok(h.command.getArgumentCompletions("handoff th").some((item) => item.value === "handoff threshold"))
   assert.equal(h.command.getArgumentCompletions("handoff threshold 12"), null, "keep an amount already being typed")
   const menus = []
-  h.ctx.ui.select = async (title, options) => { menus.push({ title, options }); return options.find((item) => item.startsWith("Automatic handoff")) }
+  h.ctx.ui.select = async (title, options) => { menus.push({ title, options }); return options.find((item) => item.includes("Automatic handoff ·")) }
   await h.command.handler("", h.ctx)
-  assert.equal(menus.length, 1, "handoff preferences must not open a second menu")
-  assert.match(menus[0].options.find((item) => item.startsWith("Automatic handoff ·")), /on.*turn off/)
-  assert.match(menus[0].options.find((item) => item.startsWith("Handoff threshold ·")), /12\.50/)
+  assert.equal(menus.length, 1)
+  assert.match(menus[0].options.find((item) => item.includes("Automatic handoff ·")), /Automatic handoff · on/)
+  assert.match(menus[0].options.find((item) => item.includes("Handoff threshold ·")), /12\.50/)
   await h.command.handler("handoff off", h.ctx)
   await h.command.handler("handoff threshold 0", h.ctx)
   assert.equal(h.saved().autoHandoff, false)

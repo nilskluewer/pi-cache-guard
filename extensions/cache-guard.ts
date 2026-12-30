@@ -18,9 +18,11 @@ import {
   warmCost,
 } from "./cache-guard-logic.ts"
 
+import { showCacheSettings } from "./cache-settings.ts"
 import { createHandoffService, type HandoffOptions } from "./handoff.ts"
 import { createHandoffChooser } from "./handoff-choice.ts"
 import { registerTransferFeature } from "./transfer-session.ts"
+import { DEFAULT_MIN_FOLD_SAVINGS_TOKENS, registerConversationFold } from "./conversation-fold.ts"
 import { CacheLearner } from "./cache-learning.ts"
 import { cacheLifetime, handoffPauseReason, nativeWarmingMode } from "./cache-policy.ts"
 import { collectCacheHistory, formatCacheHistoryReport } from "./cache-history.ts"
@@ -39,7 +41,7 @@ const PLACEMENT_HELP: Record<Placement, string> = {
   corner: "top right corner of the session",
   above: "above the editor",
   below: "below the editor",
-  footer: "footer status line (can be hidden by long statuses)",
+  footer: "footer status line (may be hidden)",
   off: "hidden",
 }
 const BAR_WIDTH = 10
@@ -52,21 +54,31 @@ function bar(remainingMs: number, ttlMs: number): { filled: string; empty: strin
 
 const isPlacement = (value: string): value is Placement => (PLACEMENTS as readonly string[]).includes(value)
 
-type Settings = { placement?: Placement; budgetUsd?: number; autoHandoff?: boolean; handoffColdCostThresholdUsd?: number }
+type Settings = {
+  placement?: Placement
+  budgetUsd?: number
+  autoHandoff?: boolean
+  handoffColdCostThresholdUsd?: number
+  autoFold?: boolean
+  showFoldOption?: boolean
+  showTransferOption?: boolean
+  showHandoffOption?: boolean
+}
 
 function loadSettings(settingsPath: string): Settings {
   try {
     if (!existsSync(settingsPath)) return {}
     const raw = JSON.parse(readFileSync(settingsPath, "utf8"))
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { autoHandoff: false }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { autoHandoff: false, autoFold: false }
     const settings: Settings = {}
     let malformed = false
     if ("placement" in raw) {
       if (typeof raw.placement === "string" && isPlacement(raw.placement)) settings.placement = raw.placement
       else malformed = true
     }
-    if ("autoHandoff" in raw) {
-      if (typeof raw.autoHandoff === "boolean") settings.autoHandoff = raw.autoHandoff
+    for (const key of ["autoHandoff", "autoFold", "showFoldOption", "showTransferOption", "showHandoffOption"] as const) {
+      if (!(key in raw)) continue
+      if (typeof raw[key] === "boolean") settings[key] = raw[key]
       else malformed = true
     }
     for (const key of ["budgetUsd", "handoffColdCostThresholdUsd"] as const) {
@@ -75,11 +87,14 @@ function loadSettings(settingsPath: string): Settings {
       else malformed = true
     }
     // The old handoffThresholdUsd measured lifetime spending. Never use it as a prompt estimate.
-    if (malformed) settings.autoHandoff = false
+    if (malformed) {
+      settings.autoHandoff = false
+      settings.autoFold = false
+    }
     return settings
   } catch {
     // A missing preference defaults on; an unreadable/malformed settings file must not.
-    return { autoHandoff: false }
+    return { autoHandoff: false, autoFold: false }
   }
 }
 
@@ -131,12 +146,21 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
   const handoff = createHandoffService(pi, { ...options.handoff, agentDir })
   const chooser = createHandoffChooser(pi, handoff, agentDir)
   const transfer = registerTransferFeature(pi, { agentDir })
+  let autoFold = loadSettings(settingsPath).autoFold ?? true
+  const folder = registerConversationFold(pi, {
+    onApplied: () => learner.reset(),
+    isAutoFoldEnabled: () => autoFold,
+    isCacheCold: (ctx) => inspect(ctx)?.status.state === "cold",
+  })
   let timer: ReturnType<typeof setInterval> | undefined
   let current: ExtensionContext | undefined
   let placement = loadSettings(settingsPath).placement ?? DEFAULT_PLACEMENT
   let budget = loadBudget(settingsPath)
   let autoHandoff = loadSettings(settingsPath).autoHandoff ?? true
   let handoffThreshold = loadSettings(settingsPath).handoffColdCostThresholdUsd ?? DEFAULT_HANDOFF_THRESHOLD_USD
+  let showFoldOption = loadSettings(settingsPath).showFoldOption ?? true
+  let showTransferOption = loadSettings(settingsPath).showTransferOption ?? true
+  let showHandoffOption = loadSettings(settingsPath).showHandoffOption ?? true
   let sessionId: string | undefined
   type Display = () => CacheDisplay
   type Corner = { content: Display; width: number; close: () => void; tui?: { requestRender(): void } }
@@ -183,11 +207,15 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     if (placement === "corner" && ctx.mode === "tui") showCorner(ctx, content)
     else closeCorner()
     ctx.ui.setStatus(STATUS_KEY, placement === "footer" && content ? cacheDisplayText(content(), false) : undefined)
-    const widget = content ? ctx.mode === "tui"
-      ? () => ({ render: (width: number) => layoutCacheDisplay(content(), width), invalidate() {} })
-      : [cacheDisplayText(content(), false)] : undefined
-    ctx.ui.setWidget(STATUS_KEY, placement === "above" ? widget : undefined, { placement: "aboveEditor" })
-    ctx.ui.setWidget(`${STATUS_KEY}-below`, placement === "below" ? widget : undefined, { placement: "belowEditor" })
+    const widget = (key: string, position: "above" | "below") => {
+      const options = { placement: position === "above" ? "aboveEditor" as const : "belowEditor" as const }
+      if (!content || placement !== position) ctx.ui.setWidget(key, undefined, options)
+      else if (ctx.mode === "tui") {
+        ctx.ui.setWidget(key, () => ({ render: (width: number) => layoutCacheDisplay(content(), width), invalidate() {} }), options)
+      } else ctx.ui.setWidget(key, [cacheDisplayText(content(), false)], options)
+    }
+    widget(STATUS_KEY, "above")
+    widget(`${STATUS_KEY}-below`, "below")
   }
 
   const refreshStatus = () => {
@@ -334,6 +362,50 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     ctx.ui.notify(`Automatic handoff threshold: estimated current-context cold prompt/cache cost must exceed ${formatUsd(usd)}. Cold-send budget is unchanged.`, "info")
   }
 
+  const setAutoFold = (ctx: ExtensionContext, enabled: boolean) => {
+    autoFold = enabled
+    save(ctx, { autoFold: enabled })
+    ctx.ui.notify(
+      enabled
+        ? "Auto-fold before compaction: on. Only folds with room for more work and an estimated payback within 16 cache hits."
+        : "Auto-fold before compaction: off.",
+      "info",
+    )
+  }
+
+  const setFoldOption = (ctx: ExtensionContext, enabled: boolean) => {
+    showFoldOption = enabled
+    save(ctx, { showFoldOption: enabled })
+    ctx.ui.notify(
+      enabled
+        ? "Cold-cache dialog: Fold conversation option shown."
+        : "Cold-cache dialog: Fold conversation option hidden (/fold-conversation remains available manually).",
+      "info",
+    )
+  }
+
+  const setTransferOption = (ctx: ExtensionContext, enabled: boolean) => {
+    showTransferOption = enabled
+    save(ctx, { showTransferOption: enabled })
+    ctx.ui.notify(
+      enabled
+        ? "Cold-cache dialog: Session transfer option shown."
+        : "Cold-cache dialog: Session transfer option hidden (/transfer-session remains available manually).",
+      "info",
+    )
+  }
+
+  const setHandoffOption = (ctx: ExtensionContext, enabled: boolean) => {
+    showHandoffOption = enabled
+    save(ctx, { showHandoffOption: enabled })
+    ctx.ui.notify(
+      enabled
+        ? "Cold-cache dialog: Saved handoff option shown when an artifact is available."
+        : "Cold-cache dialog: Saved handoff option hidden.",
+      "info",
+    )
+  }
+
   const pickHandoffThreshold = async (ctx: ExtensionContext) => {
     const typed = await ctx.ui.input("Automatic handoff: estimated current-context cold prompt/cache cost threshold in USD", String(handoffThreshold))
     if (typed === undefined) return
@@ -428,6 +500,53 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     }
   }
 
+  const showVariants = async (ctx: ExtensionContext) => {
+    const tag = (enabled: boolean) => (enabled ? "[shown in dialog]" : "[hidden in dialog]")
+    const text = [
+      "# Cache Guard · Cold-Cache & Session Transfer Variants",
+      "",
+      "Toggle which options appear in the cold-cache dialog via `/cache-guard` or:",
+      "  `/cache-guard fold on|off` · `/cache-guard transfer on|off` · `/cache-guard handoff on|off|show|hide`",
+      "",
+      "## 1. Continue (always shown)",
+      "- Same session, full unmodified context including all raw tool outputs.",
+      "- Cost: full cold-cache rebuild price.",
+      "- Best for: short sessions or when every older tool output is still needed verbatim.",
+      "",
+      `## 2. Fold conversation & continue ${tag(showFoldOption)} · auto-fold before compact: ${autoFold ? "on" : "off"}`,
+      "- Available in: cold-cache dialog, `/fold-conversation`, and automatically at Pi's compaction threshold (`/cache-guard autofold on|off`).",
+      "- Same session, non-destructive (original outputs stay untouched in the session JSONL).",
+      "- Replaces older tool outputs with deterministic 1-line `(not in context)` placeholders and removes older thinking blocks.",
+      "- Protects the last 2 user turns (or last 4 tool results in long single-turn sessions) and all error outputs (`isError: true`).",
+      "- Cost: estimated savings assume a miss. A warm prefix may need rebuilding. Auto-fold requires 10% headroom below the compaction threshold and payback within 16 cache hits.",
+      "- Best for: staying in the **same session** while paying less to rebuild an expired cache.",
+      "",
+      `## 3. Transfer to new session — Verbatim (default) ${tag(showTransferOption)}`,
+      "- Available in: cold-cache dialog + `/transfer-session [focus]`.",
+      "- Starts a **new linked session** with **$0** old-session LLM cost.",
+      "- `/transfer-session` opens an editable draft with a short context preview. The dialog sends the pending request with the full packet.",
+      "- Saved packet: user & assistant prose, tool stubs, lineage and artifacts (up to 64k characters).",
+      "- Raw history: prominent pointer to the complete unfiltered source JSONL file (`pi-sessions` / `grep` / `read`).",
+      "- Best for: >200k sessions or returning after a break when work is progressing well.",
+      "",
+      "## 4. Transfer `--fresh` (manual flag only)",
+      "- Available in: `/transfer-session --fresh [focus]` (not shown in the cold-cache dialog).",
+      "- Starts a **new linked session** with **$0** old-session LLM cost.",
+      "- Inline context: North Star, user prompts/constraints, lineage, artifact ledger, and source JSONL link — **omits** prior assistant prose and tool stubs.",
+      "- Best for: escaping a debugging rut where carrying over prior assistant reasoning would keep the agent in the same dead end.",
+      "",
+      `## 5. Saved handoff ${tag(showHandoffOption)} · auto-generation: ${autoHandoff ? "on" : "off"}`,
+      "- Available in: cold-cache dialog when an automatic handoff artifact was generated before cache expiry.",
+      "- Starts a **new linked session** seeded with an LLM-written Markdown summary generated by the old session.",
+      "- Cost: incurs 1 LLM turn in the old session while warm; small start context in the new session.",
+      "- Disable completely with `/cache-guard handoff off` and `/cache-guard handoff hide`.",
+    ].join("\n")
+
+    if (ctx.hasUI) {
+      await ctx.ui.editor("Cache Guard · Variants & Differences", text)
+    }
+  }
+
   const showHistory = async (ctx: ExtensionContext, filter = "") => {
     const entries = collectCacheHistory(agentDir, {
       filter,
@@ -440,30 +559,53 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
     }
   }
 
-  const showSettings = async (ctx: ExtensionContext) => {
-    const infoItem = "ℹ Info · How cache & learning are calculated"
-    const historyItem = "◷ History · View cache hits, misses & costs across sessions"
-    const budgetItem = `Cold-send budget · ${formatUsd(budget)}${budget === 0 ? " (always ask)" : ""} (edit amount)`
-    const handoffItem = `Automatic handoff · ${autoHandoff ? `on (turn off)${handoffPause() ? ` · ${handoffPause()}` : ""}` : "off (turn on)"}`
-    const thresholdItem = `Handoff threshold · ${formatUsd(handoffThreshold)} estimated cold cost (edit amount)`
-    const placements = new Map(PLACEMENTS.map((p) => [
-      `Countdown · ${p}${p === placement ? " (current)" : ""} · ${PLACEMENT_HELP[p]}`,
-      p,
-    ]))
-    const picked = await ctx.ui.select("Cache guard settings", [infoItem, historyItem, budgetItem, handoffItem, thresholdItem, ...placements.keys()])
-    if (picked === infoItem) await showInfo(ctx)
-    else if (picked === historyItem) await showHistory(ctx)
-    else if (picked === budgetItem) await editBudget(ctx)
-    else if (picked === handoffItem) setHandoff(ctx, !autoHandoff)
-    else if (picked === thresholdItem) await pickHandoffThreshold(ctx)
-    else {
-      const nextPlacement = picked ? placements.get(picked) : undefined
-      if (nextPlacement) setPlacement(ctx, nextPlacement)
-    }
+  const showSettings = (ctx: ExtensionContext, focus?: string) => {
+    const onOff = (enabled: boolean) => enabled ? "on" : "off"
+    return showCacheSettings(ctx, [
+      {
+        title: "Cold-cache dialog",
+        items: [
+          { id: "budget", label: "Cold-send budget", state: formatUsd(budget),
+            description: budget === 0 ? "Always ask" : "Ask before sending above this cost", run: () => editBudget(ctx) },
+          { id: "fold", label: "Show fold option", state: onOff(showFoldOption),
+            description: "/fold-conversation stays available", run: () => setFoldOption(ctx, !showFoldOption) },
+          { id: "transfer", label: "Show transfer option", state: onOff(showTransferOption),
+            description: "/transfer-session stays available", run: () => setTransferOption(ctx, !showTransferOption) },
+          { id: "saved", label: "Show saved handoff", state: onOff(showHandoffOption),
+            description: "Offer a saved summary when available", run: () => setHandoffOption(ctx, !showHandoffOption) },
+        ],
+      },
+      {
+        title: "Automation",
+        items: [
+          { id: "autofold", label: "Auto-fold", state: onOff(autoFold),
+            description: "Fold before compaction when worthwhile", run: () => setAutoFold(ctx, !autoFold) },
+          { id: "handoff", label: "Automatic handoff", state: onOff(autoHandoff),
+            description: (autoHandoff && handoffPause()) || "Generate one paid summary near cache expiry", run: () => setHandoff(ctx, !autoHandoff) },
+          { id: "threshold", label: "Handoff threshold", state: formatUsd(handoffThreshold),
+            description: "Prepare a summary above this cold cost", run: () => pickHandoffThreshold(ctx) },
+        ],
+      },
+      {
+        title: "Countdown placement",
+        items: PLACEMENTS.map(p => ({
+          id: p, label: p, state: p === placement ? "current" : undefined,
+          description: PLACEMENT_HELP[p], run: () => setPlacement(ctx, p),
+        })),
+      },
+      {
+        title: "History & help",
+        items: [
+          { id: "history", label: "History", description: "Cache hits, misses and costs across sessions", run: () => showHistory(ctx) },
+          { id: "info", label: "Info", description: "How cache estimates and learning work", run: () => showInfo(ctx) },
+          { id: "variants", label: "Variants", description: "Compare Continue, Fold, Transfer and Handoff", run: () => showVariants(ctx) },
+        ],
+      },
+    ], focus)
   }
 
   pi.registerCommand("cache-guard", {
-    description: "Cache guard settings: history [filter] | budget <usd> | handoff on (default), off, threshold <usd> (current-context cold cost) | above, below, corner, footer, off",
+    description: "Cache guard settings: variants | info | history [filter] | budget <usd> | fold on|off | autofold on|off | transfer on|off | handoff on|off|show|hide|threshold <usd> | above, below, corner, footer, off",
     getArgumentCompletions: (prefix) => {
       const [first = "", second] = prefix.trimStart().split(/\s+/, 2)
       if (second !== undefined || /\s$/.test(prefix)) {
@@ -474,7 +616,28 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
           const items = [
             { value: "handoff on", label: "on", description: "enable one automatic handoff (default; incurs costs)" },
             { value: "handoff off", label: "off", description: "disable automatic handoff" },
+            { value: "handoff show", label: "show", description: "show saved handoff option in cold-cache dialog" },
+            { value: "handoff hide", label: "hide", description: "hide saved handoff option in cold-cache dialog" },
             { value: "handoff threshold", label: "threshold", description: `estimated current-context cold prompt/cache USD threshold (now ${formatUsd(handoffThreshold)})` },
+          ].filter((item) => item.label.startsWith(typed))
+          return items.length ? items : null
+        }
+        if (first === "autofold") {
+          if (/^autofold\s+\S+\s/.test(prefix.trimStart())) return null
+          const typed = (second ?? "").toLowerCase()
+          const items = [
+            { value: "autofold on", label: "on", description: "automatically fold older tool outputs before Pi auto-compaction (default)" },
+            { value: "autofold off", label: "off", description: "disable automatic folding before compaction" },
+          ].filter((item) => item.label.startsWith(typed))
+          return items.length ? items : null
+        }
+        if (first === "fold" || first === "transfer") {
+          if (new RegExp(`^${first}\\s+\\S+\\s`).test(prefix.trimStart())) return null
+          const typed = (second ?? "").toLowerCase()
+          const label = first === "fold" ? "Fold conversation" : "Session transfer"
+          const items = [
+            { value: `${first} on`, label: "on", description: `show ${label} in cold-cache dialog` },
+            { value: `${first} off`, label: "off", description: `hide ${label} in cold-cache dialog` },
           ].filter((item) => item.label.startsWith(typed))
           return items.length ? items : null
         }
@@ -486,17 +649,43 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
         return items.length ? items : null
       }
       const items = [
+        { value: "variants", label: "variants", description: "compare Continue, Fold, Transfer, --fresh & Handoff" },
+        { value: "info", label: "info", description: "how cache countdown & learning are calculated" },
         { value: "history", label: "history", description: "view cache hits, misses & costs across all Pi sessions" },
         { value: "budget", label: "budget", description: `cost limit before asking (now ${describeBudget(budget)})` },
-        { value: "handoff", label: "handoff", description: `automatic handoff (${describeHandoff()})` },
+        { value: "fold", label: "fold", description: `cold-cache Fold option (${showFoldOption ? "shown" : "hidden"})` },
+        { value: "autofold", label: "autofold", description: `auto-fold before compaction (${autoFold ? "on" : "off"})` },
+        { value: "transfer", label: "transfer", description: `cold-cache Transfer option (${showTransferOption ? "shown" : "hidden"})` },
+        { value: "handoff", label: "handoff", description: `automatic handoff (${describeHandoff()}) · dialog: ${showHandoffOption ? "shown" : "hidden"}` },
         ...PLACEMENTS.map((p) => ({ value: p, label: p, description: PLACEMENT_HELP[p] })),
       ].filter((item) => item.label.startsWith(first))
       return items.length ? items : null
     },
     handler: async (args, ctx) => {
       const [first = "", ...rest] = args.trim().split(/\s+/)
+      if (first === "--choice") return chooser.applyChoice(rest.join(" "), ctx)
       if (!first) return showSettings(ctx)
+      if (first === "variants") return showVariants(ctx)
+      if (first === "info") return showInfo(ctx)
       if (first === "history") return showHistory(ctx, rest.join(" "))
+      if (first === "autofold") {
+        if (rest.length === 0) return showSettings(ctx, first)
+        if (rest.length === 1 && (rest[0] === "on" || rest[0] === "off")) return setAutoFold(ctx, rest[0] === "on")
+        ctx.ui.notify("Use: /cache-guard autofold on | off.", "error")
+        return
+      }
+      if (first === "fold") {
+        if (rest.length === 0) return showSettings(ctx, first)
+        if (rest.length === 1 && (rest[0] === "on" || rest[0] === "off")) return setFoldOption(ctx, rest[0] === "on")
+        ctx.ui.notify("Use: /cache-guard fold on | off.", "error")
+        return
+      }
+      if (first === "transfer") {
+        if (rest.length === 0) return showSettings(ctx, first)
+        if (rest.length === 1 && (rest[0] === "on" || rest[0] === "off")) return setTransferOption(ctx, rest[0] === "on")
+        ctx.ui.notify("Use: /cache-guard transfer on | off.", "error")
+        return
+      }
       if (first === "budget") {
         if (rest.length === 0) return pickBudget(ctx)
         const usd = parseUsd(rest.join(" "))
@@ -505,18 +694,19 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
         return
       }
       if (first === "handoff") {
-        if (rest.length === 0) return showSettings(ctx)
+        if (rest.length === 0) return showSettings(ctx, first)
         if (rest.length === 1 && (rest[0] === "on" || rest[0] === "off")) return setHandoff(ctx, rest[0] === "on")
+        if (rest.length === 1 && (rest[0] === "show" || rest[0] === "hide")) return setHandoffOption(ctx, rest[0] === "show")
         if (rest[0] === "threshold") {
           if (rest.length === 1) return pickHandoffThreshold(ctx)
           const usd = parseUsd(rest.slice(1).join(" "))
           if (usd !== undefined) return setHandoffThreshold(ctx, usd)
         }
-        ctx.ui.notify("Use: /cache-guard handoff on | off | threshold <usd> (finite, nonnegative USD).", "error")
+        ctx.ui.notify("Use: /cache-guard handoff on | off | show | hide | threshold <usd> (finite, nonnegative USD).", "error")
         return
       }
       if (isPlacement(first)) return setPlacement(ctx, first)
-      ctx.ui.notify(`Unknown option "${first}". Use: history [filter], budget <usd>, handoff on | off | threshold <usd>, ${PLACEMENTS.join(", ")}.`, "error")
+      ctx.ui.notify(`Unknown option "${first}". Use: variants, info, history [filter], budget <usd>, fold on|off, transfer on|off, handoff on|off|show|hide|threshold <usd>, ${PLACEMENTS.join(", ")}.`, "error")
     },
   })
 
@@ -616,9 +806,16 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
       `Prompt cache may need rebuilding (${reason}). On a miss, this message re-sends ~${formatTokens(tokens)} tokens: ` +
       `~${formatUsd(cost)} instead of ~${formatUsd(warmCost(model, tokens))} with a full cache hit. This is an estimate.`
 
-    const saved = chooser.offer(ctx)
+    const saved = showHandoffOption ? chooser.offer(ctx) : undefined
     const send = `Continue with ${model.name} · estimated prompt/cache cost ~${formatUsd(cost)} (${model.provider}/${model.id})`
-    const transferChoice = transfer.canTransfer(ctx) ? "Transfer to new session · $0 old-session cost" : undefined
+    const foldPlan = showFoldOption ? folder.plan(ctx, {
+      model, retention, tokens, coldCostUsd: cost,
+      minSavingsTokens: Math.max(DEFAULT_MIN_FOLD_SAVINGS_TOKENS, Math.ceil(tokens * 0.05)),
+    }) : undefined
+    const foldChoice = foldPlan && foldPlan.savingsUsd > 0
+      ? `Fold conversation & continue with ${model.name} · ~${formatUsd(foldPlan.foldedCostUsd)} (saves ~${formatUsd(foldPlan.savingsUsd)} on a miss, -~${formatTokens(foldPlan.savedTokens)} tokens / ${Math.round(100 * foldPlan.savedTokens / tokens)}%)`
+      : undefined
+    const transferChoice = showTransferOption && transfer.canTransfer(ctx) ? "Transfer to new session · $0 old-session cost" : undefined
     const alternatives = new Map(
       scopedModelOptions(ctx.scopedModels.map((entry) => entry.model), tokens, retention)
         // The current model is already represented by Continue; never list it twice.
@@ -638,6 +835,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
         choice = await ctx.ui.select(title, [
           ...(saved ? [saved.label] : []),
           send,
+          ...(foldChoice ? [foldChoice] : []),
           ...(transferChoice ? [transferChoice] : []),
           ...alternatives.keys(),
           cancel,
@@ -651,6 +849,24 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
       return { action: "handled" as const }
     }
     if (choice === send) return proceed()
+    if (foldChoice && foldPlan && choice === foldChoice) {
+      folder.apply(ctx, foldPlan)
+      const detail = [
+        foldPlan.toolResultCount
+          ? `${foldPlan.toolResultCount} tool output${foldPlan.toolResultCount === 1 ? "" : "s"}`
+          : undefined,
+        foldPlan.thinkingCount
+          ? `${foldPlan.thinkingCount} thinking block${foldPlan.thinkingCount === 1 ? "" : "s"}`
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" and ")
+      ctx.ui.notify(
+        `Folded ${detail} (-~${formatTokens(foldPlan.savedTokens)} tokens). Originals remain in the session file.`,
+        "info",
+      )
+      return proceed()
+    }
     if (saved && choice === saved.label) {
       chooser.replace(ctx, pending, saved.artifact)
       return { action: "handled" as const }

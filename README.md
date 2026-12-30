@@ -154,7 +154,7 @@ A cold cache costing a few cents is fine for many people. A cold cache costing s
 /cache-guard budget 0      always ask
 /cache-guard budget        pick from a list, or enter your own amount
 /cache-guard history       view cache hits, misses, tokens & costs across all Pi sessions
-/cache-guard               one settings menu: info, history, budget, handoff toggle/threshold, countdown placement
+/cache-guard               budget, automation, cold-cache choices, countdown, help and history
 ```
 
 Amounts are in US dollars, because Pi's model prices are in US dollars. The default is $0.10. A saved budget replaces the `PI_CACHE_GUARD_MIN_USD` environment variable, which stays as a fallback default.
@@ -167,7 +167,7 @@ Automatic handoff is **on by default**, with a **$0.50 estimated current-context
 /cache-guard handoff on                enable automatic generation (default)
 /cache-guard handoff off               disable automatic generation
 /cache-guard handoff threshold 0.50    require estimated current-context cold cost > $0.50 (default)
-/cache-guard handoff                   open the same settings menu
+/cache-guard handoff                   focus Automatic handoff in the settings tree
 ```
 
 The threshold accepts finite, nonnegative USD amounts. It is separate from the cold-send warning budget. The estimate uses the current context size, current model prices, and retention setting, with the same calculation as the cold-cache dialog. It is not lifetime spending or the estimated cost of generation. A $0.50 estimate does not trigger; an estimate above $0.50 does. A small context after compaction does not qualify just because the earlier session was expensive.
@@ -204,16 +204,14 @@ The footer remains one compact line without optional hit history; Pi controls it
 /cache-guard off        hidden
 ```
 
-`/cache-guard` opens one flat settings menu:
+`/cache-guard` shows one expanded settings tree. Use ↑/↓ to move between actions, Enter to select one, or Escape to close. Headings are skipped.
 
-- **ℹ Info**: explains how the prompt cache countdown, hits, misses, and model differences are calculated.
-- **◷ History**: opens an aligned cross-session report of cache hits, writes, misses, token counts, and catalog-calculated USD costs over the last 30 days (also available directly via `/cache-guard history [filter]`).
-- **Cold-send budget**: edits the warning threshold before cold sends.
-- **Automatic handoff**: toggles the saved on/off preference and shows when native idle warming pauses generation.
-- **Handoff threshold**: edits the USD threshold for automatic handoff preparation.
-- **Placements (`above`, `below`, `corner`, `footer`, `off`)**: direct placement selection without submenus.
+- **Cold-cache dialog**: edit the warning budget and choose whether to offer Fold, Transfer and Saved Handoff. Hiding a choice never disables `/transfer-session` or `/fold-conversation`.
+- **Automation**: toggle auto-fold or automatic handoff, see whether native idle warming pauses handoff, and edit the handoff threshold.
+- **Countdown placement**: select above, below, corner, footer or off directly.
+- **History & help**: view cache hits, misses and costs across sessions, learn how estimates work, or compare continuation options.
 
-Selecting a setting applies it directly; Escape cancels. `/cache-guard handoff` without arguments opens that same menu.
+In the TUI, `/cache-guard fold`, `/cache-guard transfer`, `/cache-guard autofold` and `/cache-guard handoff` focus the corresponding row in the same tree.
 
 Settings are saved in `~/.pi/agent/cache-guard/settings.json`.
 
@@ -234,17 +232,35 @@ Settings are saved in `~/.pi/agent/cache-guard/settings.json`.
 
 ## Transfer to a fresh session (`/transfer-session`)
 
-When returning after a break or when the prompt cache has gone stale, `/transfer-session [optional focus]` starts a fresh linked session **without prompting the old session again** ($0 old-session LLM spend):
+When returning after a break or when the prompt cache has gone stale, `/transfer-session [optional focus]` starts a fresh linked session **without sending a request to either session**. The editor starts with the old session ID, file path if available, and space for your next request. Edit it and press Enter when ready. A slash command supplied as the focus stays first so Pi can expand it on submission:
 
 ```text
-/transfer-session                       extract active branch, verify live git/MR state, report a Continuation Brief
-/transfer-session check if MR !157 merged   verify live state and continue directly with the given focus
+/transfer-session                       open a draft with the source reference
+/transfer-session --fresh [focus]       omit prior assistant prose; carry North Star, user constraints & artifact ledger
+/transfer-session check if MR !157 merged   prefill the focus without sending
 ```
 
-- **Deterministic extraction (no model call on the old session):** walks the active `parentId` branch, lists skipped branches only when they hold newer work (for example from a second Pi process on the same session), follows chained `parentSession` / Turn-0 session references up to 5 hops to keep the root North Star, preserves `compaction` and `branch_summary` entries, attributes terminal aborts/errors to the interrupted turn, redacts secrets/tokens/base64 blobs, and extracts an artifact ledger (modified files, skills used, external MR/PR/issue/Confluence URLs, git branches, recent test/build/git verifications).
-- **Live-state reconciliation:** injects the compact packet (`cache-guard.transfer-context`, collapsible in the TUI) along with the source session's `ID` and `File` path (for `pi-sessions` drill-down) and directs the fresh agent to run read-only live checks (`git`, MRs/PRs, CI, files) before mutating code.
-- **Cold-cache dialog integration:** whenever the cold-cache warning appears, **Transfer to new session · $0 old-session cost** is offered right below Continue, carrying over your pending prompt, templates/skills, and attached images with the same draft-recovery and rollback safety as saved handoffs.
+- **Deterministic extraction (no model call on the old session):** walks the active `parentId` branch, keeps user and assistant prose verbatim (up to a 64k-char default budget, trimming tool stubs first and protecting user prompts longest), attaches inline one-line tool stubs marked `(not in context)` per turn, lists skipped branches only when they hold newer work (for example from a second Pi process on the same session), follows chained `parentSession` / Turn-0 session references up to 5 hops to keep the root North Star, preserves `compaction` and `branch_summary` entries, attributes terminal aborts/errors to the interrupted turn, redacts secrets/tokens/base64 blobs, and extracts an artifact ledger (modified files, skills used, external MR/PR/issue/Confluence URLs, git branches, recent test/build/git verifications).
+- **Short preview:** the command attaches up to 4,000 characters of the packet and a link to the longer saved copy. If saving fails, the packet stays inline. Check live state and consult the original session for omitted outputs.
+- **Cold-cache dialog integration:** whenever the cold-cache warning appears, **Transfer to new session · $0 old-session cost** sends the full packet with your pending prompt, templates/skills, and attached images with the same draft-recovery and rollback safety as saved handoffs.
 - **Standalone use:** load only `extensions/transfer-session.ts` directly (`pi -e ./extensions/transfer-session.ts` or as a single-file package entry in `settings.json`) if you want `/transfer-session` without the countdown or cold-cache guard.
+
+## Fold conversation on cache expiry (`/fold-conversation`)
+
+When the prompt cache has expired and older tool outputs or thinking blocks can be folded for meaningful savings (at least ~2k tokens and 5% of the prompt, with a lower estimated cold cost), the cold-cache dialog offers an optional **Fold conversation & continue** choice showing the reduced cold prompt cost and estimated savings:
+
+```text
+> Continue with Claude Sonnet 5.5 · estimated prompt/cache cost ~$0.94
+  Fold conversation & continue with Claude Sonnet 5.5 · ~$0.41 (saves ~$0.53 on a miss, -~85k tokens / 57%)
+  Transfer to new session · $0 old-session cost
+```
+
+- **Non-destructive & lossless on disk:** replaces older `toolResult` payloads with one-line `(not in context)` placeholders and drops older `thinking` blocks via Pi's `context` hook. Original outputs stay untouched in the session JSONL file.
+- **Protects recent work & diagnostics:** keeps the last 2 user turns (or last 4 tool results in long single-turn sessions) and all error tool outputs (`isError: true`) intact.
+- **Cache-preserving after the fold:** the exact placeholder map is frozen in a `cache-guard.fold` session entry so subsequent turns send a byte-identical prefix that can reuse the new cache.
+- **Manual trigger:** run `/fold-conversation` outside the cold-cache dialog. If the cache may still be warm and rebuilding costs extra, review the estimated number of subsequent cache hits needed to recover that cost before confirming.
+- **Auto-fold:** at Pi’s compaction threshold, require at least 10% headroom below the threshold after folding and an estimated payback within 16 subsequent hits. Otherwise let Pi compact normally. This conservative estimate assumes a full rewrite and compares it with keeping the warm prefix, not with the cost of compaction. Disable with `/cache-guard autofold off`.
+- **Customize dialog options & compare variants:** run `/cache-guard variants` (or pick `Variants` under **History & help** in `/cache-guard`) to compare Continue, Fold, Transfer (Verbatim), Transfer `--fresh`, and Saved Handoff side-by-side. Toggle which choices appear in the cold-cache dialog via `/cache-guard` or `/cache-guard fold on|off`, `/cache-guard transfer on|off`, and `/cache-guard handoff on|off|show|hide`.
 
 ## Continue with a saved handoff
 
@@ -267,7 +283,7 @@ Recovery drafts contain your pending text and images. They are stored locally un
 
 Pi's runtime invalidates the old context during replacement. If sending fails after a linked replacement, Cache Guard uses the fresh command context to return to the source session. A file-less source has no resumable parent: its request and handoff stay as a draft in the new session. If Pi itself fails while creating the replacement runtime, reopen the source session to recover the saved request and images. No automatic retry occurs.
 
-Requires Pi **1.3.0 or newer** for the raw `provider_stream_event` integration. The offline real-runtime tests use installed Pi **1.4.0**, including its real cache warmer and native Anthropic and Codex protocol events. `/cache-guard-resume` is an internal, single-use command bridge, not a command to generate handoffs.
+Requires Pi **1.3.0 or newer** for the raw `provider_stream_event` integration. The offline real-runtime tests use installed Pi **1.12.0**, including its real cache warmer and native Anthropic and Codex protocol events.
 
 ## Test
 
@@ -309,6 +325,11 @@ Thanks to [@paulrohde675](https://github.com/paulrohde675) for contributing to t
 ## Patch notes
 
 See [PATCH_NOTES.md](./PATCH_NOTES.md) for the full release history.
+
+### `0.8.0` (2026-12-30)
+
+- **Added**: Cost-aware `/fold-conversation` and automatic folding before compaction. Auto-fold is on by default; disable with `/cache-guard autofold off`.
+- **Changed**: `/transfer-session` opens an editable draft instead of sending immediately. `/cache-guard` groups all settings in one expanded tree.
 
 ### `0.7.1` (2026-12-22)
 

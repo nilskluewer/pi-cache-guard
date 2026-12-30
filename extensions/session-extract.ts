@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import type { SessionEntry, SessionHeader } from "@earendil-works/pi-coding-agent"
 
-export const DEFAULT_MAX_PACKET_CHARS = 11_000
+export const DEFAULT_MAX_PACKET_CHARS = 64_000
 export const DEFAULT_MAX_CHAIN_DEPTH = 5
 const MAX_NEWER_BRANCHES = 3
 const MAX_JSONL_BYTES = 128 * 1024 * 1024
@@ -36,6 +36,7 @@ export interface TurnSummary {
   assistantReply?: string
   stopReason?: string
   userShell: string[]
+  toolStubs: string[]
 }
 
 export interface FileTouch {
@@ -99,8 +100,11 @@ export interface ExtractOptions {
   sessionsRoot?: string
 }
 
+export type TransferMode = "verbatim" | "fresh"
+
 export interface FormatOptions {
   maxChars?: number
+  mode?: TransferMode
 }
 
 type IndexedEntry = { line: number; entry: Record<string, any> }
@@ -237,6 +241,75 @@ function computeEditDelta(args: Record<string, any>): { added: number; removed: 
   return { added, removed }
 }
 
+function compactSnippet(value: unknown, limit: number): string {
+  const clean = redactText(String(value ?? "")).replace(/\s+/g, " ").trim()
+  if (!clean) return ""
+  return clean.length <= limit ? clean : clean.slice(0, Math.max(0, limit - 1)) + "…"
+}
+
+function formatToolCallStub(
+  call: { name: string; args: Record<string, any> },
+  resText: string,
+  isErr: boolean,
+): string {
+  const low = call.name.toLowerCase()
+  const errSuffix = isErr ? ` [${summarizeResult(resText, true).slice(0, 80)}]` : ""
+  if (low === "read") {
+    const p = compactSnippet(call.args.path ?? call.args.file_path ?? "", 90)
+    return p ? `read \`${p}\` (not in context)${errSuffix}` : `read (not in context)${errSuffix}`
+  }
+  if (low === "edit" || low === "multi_edit" || low === "apply_patch") {
+    const p = compactSnippet(call.args.path ?? call.args.file_path ?? "", 90)
+    const delta = computeEditDelta(call.args)
+    const deltaLabel = delta.added || delta.removed ? ` (+${delta.added}/-${delta.removed})` : ""
+    return p ? `edit \`${p}\`${deltaLabel}${errSuffix}` : `edit${deltaLabel}${errSuffix}`
+  }
+  if (low === "write") {
+    const p = compactSnippet(call.args.path ?? call.args.file_path ?? "", 90)
+    const content = String(call.args.content ?? "")
+    const lines = content ? content.split(/\r?\n/).length : 0
+    return p ? `write \`${p}\` (+${lines} lines)${errSuffix}` : `write (+${lines} lines)${errSuffix}`
+  }
+  if (low === "bash") {
+    const cmd = compactSnippet(call.args.command ?? "", 72)
+    const summary = summarizeResult(resText, isErr)
+    const shortStatus = summary.length <= 72 ? summary : summary.slice(0, 71) + "…"
+    return cmd ? `bash \`${cmd}\` -> ${shortStatus} (output not in context)` : `bash -> ${shortStatus} (output not in context)`
+  }
+  if (low === "grep") {
+    const pat = compactSnippet(call.args.pattern ?? "", 48)
+    const p = compactSnippet(call.args.path ?? "", 56)
+    const target = p ? ` in \`${p}\`` : ""
+    return pat ? `grep \`${pat}\`${target} (not in context)${errSuffix}` : `grep${target} (not in context)${errSuffix}`
+  }
+  if (low === "find" || low === "ls") {
+    const hint = compactSnippet(call.args.pattern ?? call.args.path ?? "", 64)
+    return hint ? `${low} \`${hint}\` (not in context)${errSuffix}` : `${low} (not in context)${errSuffix}`
+  }
+  if (low === "codemode") {
+    const codeRaw = String(call.args.code ?? "")
+    const ops: string[] = []
+    for (const opMatch of codeRaw.matchAll(RE_CODEMODE_FILE_OP)) {
+      const target = compactSnippet(opMatch[2], 56)
+      if (target) ops.push(`${opMatch[1]} \`${target}\``)
+    }
+    if (ops.length) {
+      const shown = ops.slice(0, 3).join(", ") + (ops.length > 3 ? `, +${ops.length - 3}` : "")
+      return `codemode (${shown}) -> ${isErr ? summarizeResult(resText, true).slice(0, 64) : "OK"} (output not in context)`
+    }
+    const firstLine = compactSnippet(
+      codeRaw.split(/\r?\n/).find((line) => line.trim() && !line.trim().startsWith("//")) ?? "",
+      64,
+    )
+    return firstLine
+      ? `codemode \`${firstLine}\` -> ${isErr ? summarizeResult(resText, true).slice(0, 64) : "OK"} (output not in context)`
+      : `codemode -> ${isErr ? summarizeResult(resText, true).slice(0, 64) : "OK"} (output not in context)`
+  }
+  const firstArg = Object.values(call.args).find((v) => typeof v === "string" && v.trim())
+  const argHint = firstArg ? ` \`${compactSnippet(firstArg, 64)}\`` : ""
+  return `${call.name}${argHint} (not in context)${errSuffix}`
+}
+
 function summarizeResult(text: string, isError: boolean): string {
   const clean = redactText(text).trim()
   if (!clean) return isError ? "ERR" : "OK"
@@ -358,7 +431,7 @@ function reconstructActiveBranch(allEntries: IndexedEntry[], leafId?: string | n
       seen.add(id)
     }
     branch.push(cursor)
-    const pid = cursor.entry.parentId
+    const pid: unknown = cursor.entry.parentId
     cursor = typeof pid === "string" && pid ? byId.get(pid) : undefined
   }
   branch.reverse()
@@ -677,6 +750,7 @@ function extractCore(
         user: redactText(text).trim(),
         imageCount,
         userShell: [],
+        toolStubs: [],
       }
       turns.push(currentTurn)
       continue
@@ -726,6 +800,13 @@ function extractCore(
 
         if (isErr && resText.trim()) {
           currentTurnErrors.push(`${call.name}: ${summarizeResult(resText, true)}`)
+        }
+
+        if (currentTurn) {
+          const stub = formatToolCallStub(call, resText, isErr)
+          if (stub && !currentTurn.toolStubs.includes(stub)) {
+            currentTurn.toolStubs.push(stub)
+          }
         }
 
         if (low === "edit" || low === "multi_edit" || low === "apply_patch") {
@@ -870,12 +951,18 @@ function renderTurnBlock(
   userLimit: number,
   asstLimit: number,
   includeAssistant: boolean,
+  stubLimit = 0,
 ): string {
   const imgTag = t.imageCount > 0 ? ` [+${t.imageCount} image${t.imageCount === 1 ? "" : "s"}]` : ""
   const userBody = middleTruncate(t.user || "(empty)", userLimit)
   const lines = [`- **[L${t.userLine}] User (turn ${t.turn})${imgTag}:** ${userBody}`]
   if (t.userShell.length) {
     lines.push(`  - User shell: ${t.userShell.map((c) => `\`${c}\``).join(", ")}`)
+  }
+  if (stubLimit > 0 && t.toolStubs.length) {
+    const shown = t.toolStubs.slice(0, stubLimit)
+    const hidden = t.toolStubs.length - shown.length
+    lines.push(`  - **Actions:** ${shown.join(" · ")}${hidden > 0 ? ` · (+${hidden} more)` : ""}`)
   }
   if (includeAssistant) {
     if (t.stopReason === "aborted") {
@@ -894,9 +981,10 @@ function renderTurnBlock(
   return lines.join("\n")
 }
 
-/** Render a bounded Markdown Transfer Packet prioritizing North Star, recent turns, and artifacts. */
+/** Render a bounded Markdown Transfer Packet prioritizing verbatim user prompts, inline tool stubs, recent turns, and artifacts. */
 export function formatTransferPacketMarkdown(packet: TransferPacket, opts: FormatOptions = {}): string {
   const maxChars = Math.max(2_000, opts.maxChars ?? DEFAULT_MAX_PACKET_CHARS)
+  const mode: TransferMode = opts.mode ?? "verbatim"
 
   const headerLines = [
     "# Deterministic Session Transfer Packet",
@@ -986,7 +1074,7 @@ export function formatTransferPacketMarkdown(packet: TransferPacket, opts: Forma
   const fixedPrefix = [...headerLines, ...newerBranchLines, ...lineageLines, ...compactionLines].join("\n")
   const fixedSuffix = artifactLines.join("\n")
 
-  // Progressive tightening tiers for conversation turns so Turn 1, the recent tail, and artifacts survive intact.
+  // Progressive tightening trims tool stubs first, then assistant prose, preserving user prompts longest.
   const tiers: Array<{
     firstUser: number
     firstAsst: number
@@ -996,29 +1084,46 @@ export function formatTransferPacketMarkdown(packet: TransferPacket, opts: Forma
     midUser: number
     midAsst: number
     midIncludeAsst: boolean
-  }> = [
-    { firstUser: 1800, firstAsst: 900, tailCount: 4, tailUser: 1100, tailAsst: 1100, midUser: 550, midAsst: 450, midIncludeAsst: true },
-    { firstUser: 1400, firstAsst: 600, tailCount: 3, tailUser: 850, tailAsst: 850, midUser: 320, midAsst: 220, midIncludeAsst: true },
-    { firstUser: 1100, firstAsst: 400, tailCount: 2, tailUser: 650, tailAsst: 650, midUser: 220, midAsst: 0, midIncludeAsst: false },
-    { firstUser: 800, firstAsst: 250, tailCount: 2, tailUser: 500, tailAsst: 450, midUser: 140, midAsst: 0, midIncludeAsst: false },
-  ]
+    tailStubs: number
+    midStubs: number
+  }> = mode === "fresh"
+    ? [
+        { firstUser: 8000, firstAsst: 0, tailCount: 4, tailUser: 6000, tailAsst: 0, midUser: 4000, midAsst: 0, midIncludeAsst: false, tailStubs: 0, midStubs: 0 },
+        { firstUser: 4000, firstAsst: 0, tailCount: 3, tailUser: 2000, tailAsst: 0, midUser: 1200, midAsst: 0, midIncludeAsst: false, tailStubs: 0, midStubs: 0 },
+        { firstUser: 1400, firstAsst: 0, tailCount: 2, tailUser: 800, tailAsst: 0, midUser: 300, midAsst: 0, midIncludeAsst: false, tailStubs: 0, midStubs: 0 },
+      ]
+    : [
+        { firstUser: 8000, firstAsst: 8000, tailCount: 6, tailUser: 6000, tailAsst: 6000, midUser: 6000, midAsst: 6000, midIncludeAsst: true, tailStubs: 16, midStubs: 12 },
+        { firstUser: 6000, firstAsst: 4000, tailCount: 4, tailUser: 4000, tailAsst: 4000, midUser: 4000, midAsst: 3000, midIncludeAsst: true, tailStubs: 10, midStubs: 4 },
+        { firstUser: 4000, firstAsst: 2500, tailCount: 4, tailUser: 3000, tailAsst: 2500, midUser: 3000, midAsst: 1200, midIncludeAsst: true, tailStubs: 8, midStubs: 0 },
+        { firstUser: 2000, firstAsst: 1000, tailCount: 3, tailUser: 1500, tailAsst: 1200, midUser: 1500, midAsst: 350, midIncludeAsst: true, tailStubs: 4, midStubs: 0 },
+        { firstUser: 1200, firstAsst: 500, tailCount: 2, tailUser: 700, tailAsst: 700, midUser: 280, midAsst: 0, midIncludeAsst: false, tailStubs: 3, midStubs: 0 },
+        { firstUser: 800, firstAsst: 250, tailCount: 2, tailUser: 500, tailAsst: 450, midUser: 140, midAsst: 0, midIncludeAsst: false, tailStubs: 0, midStubs: 0 },
+      ]
+
+  const sectionHeading =
+    mode === "fresh"
+      ? "## User Prompts & Constraints (Fresh Transfer — Prior Assistant Reasoning Omitted)"
+      : "## Conversation Trajectory (Active Branch)"
 
   let best = ""
   for (const tier of tiers) {
-    const turnBlocks: string[] = ["", "## Conversation Trajectory (Active Branch)"]
+    const turnBlocks: string[] = ["", sectionHeading]
     const total = packet.turns.length
     if (total === 0) {
       turnBlocks.push("*(No user messages on active branch)*")
     } else {
       const tailStart = Math.max(1, total - tier.tailCount)
+      const includeFirstAsst = mode !== "fresh"
+      const includeTailAsst = mode !== "fresh"
       for (let i = 0; i < total; i++) {
         const t = packet.turns[i]
         if (i === 0) {
-          turnBlocks.push(renderTurnBlock(t, tier.firstUser, tier.firstAsst, true))
+          turnBlocks.push(renderTurnBlock(t, tier.firstUser, tier.firstAsst, includeFirstAsst, tier.tailStubs))
         } else if (i >= tailStart) {
-          turnBlocks.push(renderTurnBlock(t, tier.tailUser, tier.tailAsst, true))
+          turnBlocks.push(renderTurnBlock(t, tier.tailUser, tier.tailAsst, includeTailAsst, tier.tailStubs))
         } else {
-          turnBlocks.push(renderTurnBlock(t, tier.midUser, tier.midAsst, tier.midIncludeAsst))
+          turnBlocks.push(renderTurnBlock(t, tier.midUser, tier.midAsst, tier.midIncludeAsst, tier.midStubs))
         }
       }
     }
@@ -1029,13 +1134,14 @@ export function formatTransferPacketMarkdown(packet: TransferPacket, opts: Forma
 
   // Final safety cap for very long sessions (keep Turn 1, summary count of middle turns, last 2 turns, and artifacts).
   if (packet.turns.length > 3) {
-    const first = renderTurnBlock(packet.turns[0], 700, 250, true)
+    const includeAsst = mode !== "fresh"
+    const first = renderTurnBlock(packet.turns[0], 700, 250, includeAsst, 0)
     const skipped = packet.turns.length - 3
-    const tail = packet.turns.slice(-2).map((t) => renderTurnBlock(t, 450, 450, true))
+    const tail = packet.turns.slice(-2).map((t) => renderTurnBlock(t, 450, 450, includeAsst, 0))
     const compact = [
       fixedPrefix,
       "",
-      "## Conversation Trajectory (Active Branch)",
+      sectionHeading,
       first,
       `- *(… ${skipped} intermediate user turn${skipped === 1 ? "" : "s"} omitted for length; inspect source session via \`pi-sessions\` for details …)*`,
       ...tail,

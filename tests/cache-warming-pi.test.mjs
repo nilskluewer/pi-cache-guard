@@ -1,3 +1,4 @@
+import { renderSettings } from "./settings-ui.mjs"
 import assert from "node:assert/strict"
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -304,10 +305,11 @@ async function createWarmingFixture(
     mode: "tui",
     onError: (error) => errors.push(error),
     uiContext: {
-      select: async (title, choices) => {
-        if (title === "Cache guard settings") { menus.push([...choices]); return undefined }
-        throw new Error("Unexpected cold-send chooser during warming test")
-      },
+      custom: factory => renderSettings(factory, ({ render, press }) => {
+        menus.push(render())
+        press("\x1b")
+      }),
+      select: async () => { throw new Error("Unexpected cold-send chooser during warming test") },
       notify: (text) => notes.push(text),
       setStatus: (_key, value) => {
         if (value) statuses.push(value)

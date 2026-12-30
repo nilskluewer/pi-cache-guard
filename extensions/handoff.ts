@@ -220,7 +220,7 @@ export function createHandoffService(pi: ExtensionAPI, options: HandoffOptions =
   })
   pi.on("before_agent_start", (event, ctx) => {
     if (!active || !belongs(ctx)) return
-    if (event.prompt !== HANDOFF_PROMPT || active.started) {
+    if (!("prompt" in event) || event.prompt !== HANDOFF_PROMPT || active.started) {
       fail(ctx, active.state, "Another request interrupted generation")
       return
     }

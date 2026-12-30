@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
+### Added
+
+- `/fold-conversation` replaces older tool outputs and thinking blocks in the model context while keeping the original session file intact. When a warm cache could cost more to rebuild, the confirmation estimates how many cache hits would recover that cost.
+- Auto-fold is on by default at Pi’s compaction threshold. It requires 10% headroom after folding and an estimated payback within 16 cache hits. Disable it with `/cache-guard autofold off`.
+- `/cache-guard variants` compares the options for continuing a session. The cold-cache dialog can offer folding when it would save at least 2,000 tokens, 5% of the prompt and money on a miss.
+
+### Changed
+
+- `/transfer-session` opens an editable draft with a source reference and short context preview. It does not send until you submit the draft. The saved packet includes compact tool summaries; `--fresh` omits previous assistant prose.
+- `/cache-guard` shows all settings in one expanded tree. Dialog visibility controls leave manual commands available. Transfers and saved handoffs no longer register an extra slash command.
+
+## [0.7.2] - 2026-12-24
+
+- Added npm and license badges to the README.
+
 ## [0.7.1] - 2026-12-22
 
 ### Fixed
