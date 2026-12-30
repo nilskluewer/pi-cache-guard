@@ -431,7 +431,7 @@ function reconstructActiveBranch(allEntries: IndexedEntry[], leafId?: string | n
       seen.add(id)
     }
     branch.push(cursor)
-    const pid = cursor.entry.parentId
+    const pid: unknown = cursor.entry.parentId
     cursor = typeof pid === "string" && pid ? byId.get(pid) : undefined
   }
   branch.reverse()

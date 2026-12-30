@@ -6,37 +6,20 @@ import test from "node:test"
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai"
 import { createAgentSessionServices, createAgentSessionFromServices, ModelRuntime,
   SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent"
+import { renderSettings } from "./settings-ui.mjs"
 import extension from "../extensions/cache-guard.ts"
 
-// Oracle: assigned flat-menu acceptance requirements, not the current UI output.
-// Claim                         | Plausible error                 | Observable criterion
-// Main menu exposes preferences | handoff/placement submenu      | named rows in first selector
-// Toggle changes immediately    | second selector or input       | one select, zero inputs, saved opposite state
-// Numeric edits are direct      | budget presets / wrong key     | one select/input, only intended setting changes
-// Placement is direct           | placement submenu / lost prefs | one select, zero inputs, only placement changes
-// Cancellation is inert         | eager write / default overwrite| byte-for-byte unchanged settings
-// /cache-guard handoff is alias | dedicated handoff screen       | same title and options as /cache-guard
-// Scope: real Pi prompt/command dispatch and file persistence; UI answers are controlled.
-// All five named placements are covered. The assignment says six but gives no sixth name.
 const placements = ["above", "below", "corner", "footer", "off"]
 const initial = { budgetUsd: 0.23, placement: "below", autoHandoff: false, handoffColdCostThresholdUsd: 0.87 }
 const titles = { budget: "Cold-send budget", toggle: "Automatic handoff", threshold: "Handoff threshold" }
 
 function row(choices, prefix) {
-  const matches = choices.filter((choice) => choice.startsWith(`${prefix} ·`))
-  assert.equal(matches.length, 1, `Expected one ${prefix} row directly in the main menu; got ${JSON.stringify(choices)}`)
+  const matches = choices.filter(choice => choice.startsWith(prefix + " "))
+  assert.equal(matches.length, 1, `Expected one ${prefix} row; got ${JSON.stringify(choices)}`)
   return matches[0]
 }
 
-function placementRow(choices, placement) {
-  // Allow a Countdown prefix or a plain placement name, but match a whole name:
-  // "above" must not accidentally match a help sentence in a different row.
-  const matches = choices.filter((choice) => new RegExp(`^(?:Countdown\\s*·\\s*)?${placement}(?:\\s|$)`, "i").test(choice))
-  assert.equal(matches.length, 1, `Expected ${placement} directly in the main menu; got ${JSON.stringify(choices)}`)
-  return matches[0]
-}
-
-async function fixture(t, { saved = initial, choose = () => undefined, answer } = {}) {
+async function fixture(t, { saved = initial, choose = () => undefined, answer, interact } = {}) {
   const root = mkdtempSync(join(tmpdir(), "cache-guard-settings-pi-"))
   const cwd = join(root, "workspace"), agentDir = join(root, "agent")
   mkdirSync(cwd); mkdirSync(agentDir)
@@ -92,11 +75,22 @@ async function fixture(t, { saved = initial, choose = () => undefined, answer } 
   ;({ session } = await createAgentSessionFromServices({ services, sessionManager: SessionManager.inMemory(cwd), model, noTools: true }))
   await session.bindExtensions({ mode: "tui", onError: (error) => errors.push(error),
     uiContext: {
-      select: async (title, choices) => {
-        selects.push({ title, choices: [...choices] })
-        assert.ok(++commandSelects <= 1, "Nested selector or menu loop: each command must open only one settings menu")
-        return choose(choices, title)
-      },
+      select: async () => assert.fail("A setting must not open a second selector"),
+      custom: factory => renderSettings(factory, ui => {
+        assert.equal(++commandSelects, 1)
+        const lines = ui.render()
+        const leaves = lines.filter(line => /^[→ ] [├└]─ /.test(line))
+        const choices = leaves.map(line => line.slice(5))
+        selects.push({ title: lines[0], choices, lines })
+        if (interact) return interact(ui)
+        const choice = choose(choices)
+        if (choice === undefined) return ui.press("\x1b")
+        const start = leaves.findIndex(line => line.startsWith("→ "))
+        const index = choices.indexOf(choice)
+        assert.ok(start >= 0 && index >= 0)
+        for (let i = 0; i < Math.abs(index - start); i++) ui.press(index > start ? "\x1b[B" : "\x1b[A")
+        ui.press("\r")
+      }),
       input: async (title, placeholder) => {
         inputs.push({ title, placeholder })
         assert.ok(++commandInputs <= 1, "Each edit must use at most one input")
@@ -107,7 +101,6 @@ async function fixture(t, { saved = initial, choose = () => undefined, answer } 
         return text
       },
       confirm: async () => { assert.fail("Settings must not open a confirmation dialog") },
-      custom: async () => { assert.fail("Settings must not open a custom second screen") },
       notify: (text, level) => notes.push({ text, level }), setStatus: () => {}, setWidget: () => {},
       theme: { fg: (_color, text) => text },
     } })
@@ -127,7 +120,7 @@ async function fixture(t, { saved = initial, choose = () => undefined, answer } 
 
 test("startup migrates legacy settings unchanged and command updates only new file", { timeout: 10000 }, async (t) => {
   const legacy = { budgetUsd: 0.42, placement: "footer", autoHandoff: false, handoffColdCostThresholdUsd: 0.99 }
-  const h = await fixture(t, { saved: legacy, choose: (choices) => choices.find((c) => c.startsWith("Countdown · corner")) })
+  const h = await fixture(t, { saved: legacy, choose: (choices) => row(choices, "corner") })
   const legacyFile = join(h.agentDir, "cache-guard.json")
   const newFile = join(h.agentDir, "cache-guard", "settings.json")
   assert.equal(existsSync(legacyFile), false, "legacy file must be removed after migration")
@@ -138,29 +131,36 @@ test("startup migrates legacy settings unchanged and command updates only new fi
   assert.equal(h.saved().budgetUsd, 0.42)
 })
 
-test("real Pi /cache-guard exposes budget, toggle, threshold and every named placement in one menu", { timeout: 10000 }, async (t) => {
+test("real Pi /cache-guard shows every action under a non-selectable heading in one tree", { timeout: 10000 }, async (t) => {
   const h = await fixture(t)
   await h.prompt()
   assert.equal(h.selects.length, 1)
   assert.equal(h.selects[0].title, "Cache guard settings")
   const choices = h.selects[0].choices
-  assert.ok(choices.some((choice) => choice.includes("History ·")), `Expected History · row in menu; got ${JSON.stringify(choices)}`)
+  assert.equal(choices.length, 15)
   assert.ok(row(choices, titles.budget).includes("$0.23"))
-  assert.match(row(choices, titles.toggle), /off.*\(turn on\)/i)
-  assert.ok(row(choices, titles.threshold).includes("$0.87"))
-  for (const placement of placements) placementRow(choices, placement)
+  assert.match(row(choices, titles.threshold), /\$0\.87/)
+  assert.match(row(choices, titles.toggle), /off/)
+  assert.match(row(choices, "below"), /current/)
+  const tree = h.selects[0].lines.slice(1, -1).map(line => line.slice(2).split(/  +/)[0])
+  assert.deepEqual(tree, [
+    "Cold-cache dialog", "├─ Cold-send budget", "├─ Show fold option", "├─ Show transfer option", "└─ Show saved handoff",
+    "Automation", "├─ Auto-fold", "├─ Automatic handoff", "└─ Handoff threshold",
+    "Countdown placement", "├─ corner", "├─ above", "├─ below", "├─ footer", "└─ off",
+    "History & help", "├─ History", "├─ Info", "└─ Variants",
+  ])
   assert.equal(h.inputs.length, 0)
   assert.equal(h.bytes(), h.originalBytes)
 })
 
 for (const enabled of [false, true]) {
-  test(`real Pi main-menu toggle changes ${enabled ? "on to off" : "off to on"} without a second selector or input`, { timeout: 10000 }, async (t) => {
+  test(`real Pi automation toggle changes ${enabled ? "on to off" : "off to on"} without input`, { timeout: 10000 }, async (t) => {
     const saved = { ...initial, autoHandoff: enabled }
     const h = await fixture(t, { saved, choose: (choices) => row(choices, titles.toggle) })
     await h.prompt()
     assert.equal(h.selects.length, 1)
     assert.equal(h.inputs.length, 0)
-    assert.match(row(h.selects[0].choices, titles.toggle), enabled ? /on.*\(turn off\)/i : /off.*\(turn on\)/i)
+    assert.match(row(h.selects[0].choices, titles.toggle), enabled ? /\bon\b/ : /\boff\b/)
     assert.deepEqual(h.saved(), { ...saved, autoHandoff: !enabled })
   })
 }
@@ -186,9 +186,9 @@ test("real Pi cold-send budget uses one direct input and preserves the independe
 })
 
 for (const placement of placements) {
-  test(`real Pi main-menu countdown ${placement} saves directly without altering handoff or budget`, { timeout: 10000 }, async (t) => {
+  test(`real Pi countdown placement ${placement} saves directly without altering handoff or budget`, { timeout: 10000 }, async (t) => {
     const saved = { ...initial, placement: placement === "below" ? "above" : "below" }
-    const h = await fixture(t, { saved, choose: (choices) => placementRow(choices, placement) })
+    const h = await fixture(t, { saved, choose: (choices) => row(choices, placement) })
     await h.prompt()
     assert.equal(h.selects.length, 1)
     assert.equal(h.inputs.length, 0)
@@ -208,7 +208,7 @@ test("real Pi cancelling the main settings selector does not rewrite any prefere
 for (const prefix of [titles.budget, titles.threshold]) {
   test(`real Pi cancelling the direct ${prefix} input leaves settings unchanged`, { timeout: 10000 }, async (t) => {
     const h = await fixture(t, { choose: (choices) => row(choices, prefix) })
-    await h.prompt()
+    await h.prompt(prefix === titles.threshold ? "/cache-guard handoff" : "/cache-guard")
     assert.equal(h.selects.length, 1)
     assert.equal(h.inputs.length, 1)
     assert.equal(h.bytes(), h.originalBytes)
@@ -216,20 +216,20 @@ for (const prefix of [titles.budget, titles.threshold]) {
   })
 }
 
-test("real Pi /cache-guard handoff without arguments opens the same main settings menu", { timeout: 10000 }, async (t) => {
+test("bare option commands focus the corresponding leaf without hiding other settings", async t => {
   const h = await fixture(t)
-  await h.prompt()
-  await h.prompt("/cache-guard handoff")
-  assert.equal(h.selects.length, 2, "Exactly one selector per command")
-  assert.equal(h.selects[0].title, "Cache guard settings")
-  assert.deepEqual(h.selects[1], h.selects[0], "Handoff must be an alias, not a second handoff screen")
-  assert.equal(h.inputs.length, 0)
+  for (const [command, label] of Object.entries({ handoff: "Automatic handoff", autofold: "Auto-fold", fold: "Show fold option", transfer: "Show transfer option" })) {
+    await h.prompt("/cache-guard " + command)
+    const { lines, choices } = h.selects.at(-1)
+    assert.equal(choices.length, 15)
+    assert.ok(lines.find(line => line.startsWith("→ ")).includes(label))
+  }
   assert.equal(h.bytes(), h.originalBytes)
 })
 
 test("real Pi /cache-guard menu History item and /cache-guard history subcommand open cross-session history in editor without modifying settings", { timeout: 10000 }, async (t) => {
   const h = await fixture(t, {
-    choose: (choices) => choices.find((choice) => choice.includes("History ·")),
+    choose: (choices) => row(choices, "History"),
   })
   const sessionsDir = join(h.agentDir, "sessions", "--workspace--")
   mkdirSync(sessionsDir, { recursive: true })
@@ -312,7 +312,7 @@ test("real Pi /cache-guard menu History item and /cache-guard history subcommand
 
 test("real Pi /cache-guard variants opens comparison doc and fold/transfer/handoff visibility toggles persist", { timeout: 10000 }, async (t) => {
   const h = await fixture(t, {
-    choose: (choices) => choices.find((c) => c.startsWith("Dialog · Fold conversation ·")),
+    choose: (choices) => row(choices, "Show fold option"),
   })
 
   await h.prompt("/cache-guard variants")
@@ -324,7 +324,6 @@ test("real Pi /cache-guard variants opens comparison doc and fold/transfer/hando
   assert.match(h.editors[0].text, /Transfer `--fresh`/)
   assert.match(h.editors[0].text, /Saved handoff \[shown in dialog\]/)
 
-  // One-click toggle in main menu hides Fold conversation.
   await h.prompt("/cache-guard")
   assert.equal(h.selects.length, 1)
   assert.equal(h.saved().showFoldOption, false)
@@ -339,4 +338,31 @@ test("real Pi /cache-guard variants opens comparison doc and fold/transfer/hando
   assert.match(h.editors[1].text, /Fold conversation & continue \[hidden in dialog\]/)
   assert.match(h.editors[1].text, /Transfer to new session — Verbatim \(default\) \[hidden in dialog\]/)
   assert.match(h.editors[1].text, /Saved handoff \[hidden in dialog\]/)
+})
+
+test("short terminals scroll to the selected leaf and clicks skip headings", async t => {
+  const h = await fixture(t, {
+    interact({ render, component, terminal, press }) {
+      terminal.rows = 11
+      terminal.columns = 42
+      press("\x1b[A")
+      const lines = render()
+      assert.ok(lines.length <= terminal.rows)
+      assert.ok(lines.some(line => line.startsWith("→ ") && line.includes("Variants")))
+      const click = label => component.handleMouse({ type: "click", button: "left", y: lines.findIndex(line => line.includes(label)) })
+      click("History & help")
+      click("footer")
+    },
+  })
+  await h.prompt()
+  assert.deepEqual(h.saved(), { ...initial, placement: "footer" })
+})
+
+test("dialog offers and automation settings toggle independently in the same tree", async t => {
+  const h = await fixture(t, { interact: ({ press }) => press("\r") })
+  await h.prompt("/cache-guard fold")
+  assert.deepEqual(h.saved(), { ...initial, showFoldOption: false })
+  await h.prompt("/cache-guard autofold")
+  await h.prompt("/cache-guard transfer")
+  assert.deepEqual(h.saved(), { ...initial, showFoldOption: false, autoFold: false, showTransferOption: false })
 })

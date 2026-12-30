@@ -202,6 +202,7 @@ async function createOfflineRuntime(t, { extensionFactory = cacheGuardExtension,
   const runtime = await createAgentSessionRuntime(createRuntime, { cwd, agentDir, sessionManager: manager })
   t.after(() => runtime.dispose())
 
+  let draft = ""
   const bind = async (session) =>
     session.bindExtensions({
       mode: "tui",
@@ -211,8 +212,8 @@ async function createOfflineRuntime(t, { extensionFactory = cacheGuardExtension,
           dialogs.push({ title, choices: [...choices] })
           return pick(choices)
         },
-        setEditorText: () => {},
-        getEditorText: () => "",
+        setEditorText: (text) => { draft = text },
+        getEditorText: () => draft,
         notify: (text, level) => notes.push({ text, level }),
         setStatus: () => {},
         setWidget: () => {},
@@ -244,6 +245,7 @@ async function createOfflineRuntime(t, { extensionFactory = cacheGuardExtension,
     dialogs,
     parentFile: manager.getSessionFile(),
     parentId: manager.getSessionId(),
+    draft: () => draft,
     waitReplaced: () => replacementDone,
   }
 }
@@ -258,19 +260,23 @@ test("/transfer-session starts a fresh session with deterministic packet and zer
   assert.deepEqual(h.errors, [])
   assert.notEqual(h.runtime.session, original)
   assert.equal(h.runtime.session.sessionManager.getHeader().parentSession, h.parentFile)
-  assert.equal(h.requests.length, 1, "only the new session sends a model request")
+  assert.equal(h.requests.length, 0)
+  assert.equal(h.draft(), `Session ID: ${h.parentId}\nFile: ${h.parentFile}\n\n`)
+  await h.runtime.session.prompt(h.draft() + "Check the migration")
+  assert.equal(h.requests.length, 1)
   assert.notEqual(h.requests[0].sessionId, h.parentId, "old stale session must never be prompted")
 
   const sent = JSON.stringify(h.requests[0].messages)
   assert.ok(sent.includes("NORTH STAR: Migrate template storage to Postgres"))
   assert.ok(sent.includes("src/store.ts"))
   assert.ok(sent.includes("edit `src/store.ts` (+1/-1)"))
-  assert.ok(sent.includes("Full unfiltered source session:"))
+  assert.ok(sent.includes("Source session file:"))
   assert.ok(sent.includes(h.parentFile))
-  assert.ok(sent.includes("(not in context)"))
+  assert.ok(sent.includes("Verify relevant live state"))
   assert.ok(sent.includes("merge_requests/157"))
   assert.ok(sent.includes(h.parentId))
-  assert.ok(sent.includes("Continuation Brief"))
+  assert.ok(sent.includes("Check the migration"))
+  assert.ok(!sent.includes("Continuation Brief"))
   assert.equal(sent.includes("ABANDONED FORK: use SQLite instead"), false, "abandoned fork must not leak into transfer packet")
   assert.equal(sent.includes("glpat-secret1234567890"), false, "tokens must be redacted")
 
@@ -285,12 +291,28 @@ test("/transfer-session starts a fresh session with deterministic packet and zer
   assert.doesNotMatch(savedMd, /glpat-secret1234567890/)
 })
 
+test("hiding the cold-cache transfer option leaves /transfer-session available", async t => {
+  const h = await createOfflineRuntime(t)
+  const original = h.runtime.session
+  await original.prompt("/cache-guard transfer off")
+  await original.prompt("/transfer-session check the migration")
+  await h.waitReplaced()
+  assert.deepEqual(h.errors, [])
+  assert.notEqual(h.runtime.session, original)
+  assert.ok(h.draft().includes(h.parentId))
+  assert.ok(h.draft().endsWith("check the migration"))
+  assert.equal(h.requests.length, 0)
+})
+
 test("/transfer-session forwards explicit focus and expands leading slash templates", { timeout: 15000 }, async (t) => {
   const h = await createOfflineRuntime(t)
   await h.runtime.session.prompt("/transfer-session /fixture-template check if MR 157 merged")
   await h.waitReplaced()
 
   assert.deepEqual(h.errors, [])
+  assert.equal(h.requests.length, 0)
+  assert.ok(h.draft().endsWith("/fixture-template check if MR 157 merged"))
+  await h.runtime.session.prompt(h.draft())
   assert.equal(h.requests.length, 1)
   const sent = JSON.stringify(h.requests[0].messages)
   assert.ok(sent.includes("Expanded template: check if MR 157 merged"))
@@ -317,6 +339,7 @@ test("cold-cache dialog Transfer option switches session with $0 old-session cos
   const msgs = h.requests[0].messages
   const payload = JSON.stringify(msgs)
   assert.ok(payload.includes("Deterministic Session Transfer Packet"))
+  assert.equal(payload.includes("/cache-guard --choice"), false)
   assert.ok(payload.includes("Expanded template: Check if MR 157 merged"))
   assert.ok(msgs.some((m) => m.role === "user" && Array.isArray(m.content) && m.content.some((c) => c.type === "image")))
 
@@ -364,6 +387,9 @@ test("/transfer-session --fresh omits prior assistant prose while preserving use
   await h.waitReplaced()
 
   assert.deepEqual(h.errors, [])
+  assert.equal(h.requests.length, 0)
+  assert.ok(h.draft().endsWith("rethink storage migration"))
+  await h.runtime.session.prompt(h.draft())
   assert.equal(h.requests.length, 1)
   const sent = JSON.stringify(h.requests[0].messages)
   assert.ok(sent.includes("NORTH STAR: Migrate template storage to Postgres"))
@@ -372,4 +398,19 @@ test("/transfer-session --fresh omits prior assistant prose while preserving use
   assert.ok(sent.includes("rethink storage migration"))
   assert.ok(sent.includes("--fresh"))
   assert.equal(sent.includes("Agreed to use Postgres schema v2."), false, "fresh mode must omit prior assistant prose")
+})
+
+test("/transfer-session keeps a long packet on disk and only attaches a preview", async t => {
+  const h = await createOfflineRuntime(t)
+  for (let i = 1; i <= 20; i++) {
+    h.runtime.session.sessionManager.appendMessage({ role: "user", content: `Part ${i}: ` + "more context ".repeat(60), timestamp: i })
+  }
+  await h.runtime.session.prompt("/transfer-session")
+  await h.waitReplaced()
+  assert.deepEqual(h.errors, [])
+  assert.equal(h.requests.length, 0)
+  const message = h.runtime.session.messages.find(m => m.customType === TRANSFER_CONTEXT_TYPE)
+  assert.ok(message.content.length < 4500)
+  assert.ok(message.content.includes(message.details.savedPath))
+  assert.ok(readFileSync(message.details.savedPath, "utf8").length > 10000)
 })

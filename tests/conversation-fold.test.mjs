@@ -134,6 +134,15 @@ test("plans deterministic fold for older tool outputs and thinking while protect
   })
   assert.equal(second, undefined, "already-folded outputs are not planned again")
 
+  const auto = planConversationFold(manager.getBranch(), {
+    model,
+    retention: "short",
+    tokens: plan.foldedTokens,
+    coldCostUsd: plan.foldedCostUsd,
+    forContextEdits: true,
+  })
+  assert.equal(auto, undefined, "projecting an existing fold is not a saving")
+
   // Applying fold to messages replaces targeted toolResult + strips targeted thinking deterministically.
   const rawMessages = manager
     .getBranch()
@@ -306,4 +315,28 @@ test("planConversationFold emits native contextEdits and skips already context_e
     forContextEdits: true,
   })
   assert.equal(second, undefined, "already context_edit-folded entry must not be re-folded")
+})
+
+test("automatic planning projects old placeholders but prices only new savings at the model’s read/write rates", () => {
+  const manager = SessionManager.inMemory("/repo")
+  for (let i = 1; i <= 4; i++) {
+    appendTurn(manager, {
+      user: "Inspect " + i,
+      toolCalls: [{ type: "toolCall", id: "tc" + i, name: "read", arguments: {} }],
+      toolResults: [{ toolCallId: "tc" + i, toolName: "read", content: [{ type: "text", text: "x".repeat(40000) }] }],
+      reply: "Read",
+      ts: i * 1000,
+    })
+  }
+  const astra = { ...model, id: "gpt-6.3-astra", cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 } }
+  const input = { model: astra, retention: "short", tokens: 100000, coldCostUsd: 1 }
+  const first = planConversationFold(manager.getBranch(), { ...input, protectedUserTurns: 3 })
+  manager.appendCustomEntry(FOLD_ENTRY_TYPE, first.record)
+  const plan = planConversationFold(manager.getBranch(), { ...input, forContextEdits: true })
+  assert.equal(plan.contextEdits.length, 2)
+  assert.deepEqual(Object.keys(plan.record.toolResults), ["tc2"])
+  assert.equal(plan.savedTokens, first.savedTokens)
+  assert.equal(plan.warmCostUsd, 0.04)
+  assert.equal(plan.paybackHits, Math.ceil((plan.foldedCostUsd - 0.04) / (plan.savedTokens * 0.4 / 1e6)))
+  assert.ok(plan.paybackHits > 200)
 })

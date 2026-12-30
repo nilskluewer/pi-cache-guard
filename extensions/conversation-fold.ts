@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent"
 import { Text } from "@earendil-works/pi-tui"
 
-import { coldCost, formatTokens, formatUsd, getRetention, type Retention } from "./cache-guard-logic.ts"
+import { coldCost, formatTokens, formatUsd, getRetention, warmCost, type Retention } from "./cache-guard-logic.ts"
 import { redactText } from "./session-extract.ts"
 
 export const FOLD_ENTRY_TYPE = "cache-guard.fold"
@@ -21,6 +21,9 @@ export const DEFAULT_PROTECTED_TAIL_TOOL_RESULTS = 4
 export const DEFAULT_MIN_RESULT_TOKENS = 100
 export const DEFAULT_MIN_NET_ITEM_SAVINGS = 60
 export const DEFAULT_MIN_FOLD_SAVINGS_TOKENS = 2_000
+
+// Avoid trading a warm prefix for a rebuild that needs many more requests to pay off.
+const MAX_AUTO_FOLD_PAYBACK_HITS = 16
 
 export interface FoldRecord {
   version: 1
@@ -49,6 +52,8 @@ export interface FoldPlan {
   foldedTokens: number
   foldedCostUsd: number
   savingsUsd: number
+  warmCostUsd: number
+  paybackHits: number
   toolResultCount: number
   thinkingCount: number
 }
@@ -273,7 +278,6 @@ export function planConversationFold(
       const placeholderTokens = Math.ceil(placeholder.length / 4)
       const netSaved = origTokens - placeholderTokens
       if (netSaved < DEFAULT_MIN_NET_ITEM_SAVINGS) continue
-      newToolResults[id] = placeholder
       if (entryId) {
         contextEdits.push({
           type: "context_edit",
@@ -281,6 +285,9 @@ export function planConversationFold(
           replacement: { content: [{ type: "text", text: placeholder }] },
         })
       }
+      // Persist prior hook-only folds in Pi’s projection without counting them as new savings.
+      if (existingPlaceholder) continue
+      newToolResults[id] = placeholder
       rawSavedTokens += netSaved
       continue
     }
@@ -295,7 +302,6 @@ export function planConversationFold(
         ? msg.content.filter((block: any) => !block || block.type !== "thinking")
         : []
       if (nonThinking.length === 0 || nonThinking.length === msg.content.length) continue
-      newThinkingKeys.push(key)
       if (entryId) {
         contextEdits.push({
           type: "context_edit",
@@ -303,6 +309,8 @@ export function planConversationFold(
           replacement: { content: nonThinking },
         })
       }
+      if (existing.thinkingKeys.has(key)) continue
+      newThinkingKeys.push(key)
       rawSavedTokens += thinkingTokens
     }
   }
@@ -318,6 +326,13 @@ export function planConversationFold(
   const foldedTokens = Math.max(1, input.tokens - savedTokens)
   const foldedCostUsd = coldCost(input.model, foldedTokens, input.retention)
   const savingsUsd = Math.max(0, input.coldCostUsd - foldedCostUsd)
+
+  // Worst case: the edit invalidates the entire warm prefix. Each subsequent hit
+  // saves only the read cost of the removed tokens, not their write cost.
+  const warmCostUsd = warmCost(input.model, input.tokens)
+  const premium = foldedCostUsd - warmCostUsd
+  const savedPerHit = warmCostUsd - warmCost(input.model, foldedTokens)
+  const paybackHits = premium <= 0 ? 0 : savedPerHit > 0 ? Math.ceil(premium / savedPerHit) : Infinity
 
   const record: FoldRecord = {
     version: 1,
@@ -336,6 +351,8 @@ export function planConversationFold(
     foldedTokens,
     foldedCostUsd,
     savingsUsd,
+    warmCostUsd,
+    paybackHits,
     toolResultCount,
     thinkingCount,
   }
@@ -456,12 +473,13 @@ export function estimateBoundaryContextTokens(event: Pick<TurnEndEvent, "context
 
 export interface ConversationFolderOptions {
   onApplied?: () => void
+  isCacheCold?: (ctx: ExtensionContext) => boolean
   isAutoFoldEnabled?: () => boolean
 }
 
 export interface ConversationFolder {
   plan(ctx: ExtensionContext, input: FoldPlanInput): FoldPlan | undefined
-  apply(ctx: ExtensionContext, plan: FoldPlan): void
+  apply(ctx: ExtensionContext, plan: FoldPlan, source?: "manual" | "dialog"): void
   getActiveState(ctx: ExtensionContext): ActiveFoldState
 }
 
@@ -479,9 +497,7 @@ export function registerConversationFold(
     return folded ? { messages: folded as any } : undefined
   })
 
-  // Act as a lossless first-tier defense right before Pi's threshold auto-compaction:
-  // native context_edit entries shrink Pi's projected context so auto-compaction only
-  // runs if folding is not enough to bring tokens back below the compaction threshold.
+  // Native edits let Pi evaluate compaction against the folded projection.
   pi.on("turn_end", (event, ctx) => {
     if (!isAutoFoldEnabled() || event.outcome !== "completed") return undefined
     const model = ctx.model
@@ -502,6 +518,10 @@ export function registerConversationFold(
       forContextEdits: true,
     })
     if (!plan || plan.contextEdits.length === 0) return undefined
+
+    // Leave room for more work, not just enough to postpone compaction by one small result.
+    const threshold = model.contextWindow - compactionSettings.reserveTokens
+    if (plan.foldedTokens > threshold * 0.9 || plan.paybackHits > MAX_AUTO_FOLD_PAYBACK_HITS) return undefined
 
     const autoRecord: FoldRecord = { ...plan.record, source: "auto" }
     onApplied?.()
@@ -539,8 +559,8 @@ export function registerConversationFold(
     return new Text(theme.fg("dim", `↪ ${verb} ${detail}${saved} · originals preserved in session file`), 0, 0)
   })
 
-  const apply = (_ctx: ExtensionContext, plan: FoldPlan) => {
-    pi.appendEntry(FOLD_ENTRY_TYPE, plan.record)
+  const apply = (_ctx: ExtensionContext, plan: FoldPlan, source: "manual" | "dialog" = "dialog") => {
+    pi.appendEntry(FOLD_ENTRY_TYPE, { ...plan.record, source })
     onApplied?.()
   }
 
@@ -577,13 +597,20 @@ export function registerConversationFold(
         ctx.ui.notify("Nothing substantial to fold yet (recent turns and errors stay protected).", "info")
         return
       }
-      apply(ctx, plan)
+      if (plan.paybackHits > 0 && !resolved.isCacheCold?.(ctx)) {
+        const payback = Number.isFinite(plan.paybackHits)
+          ? `About ${plan.paybackHits} subsequent cache hits to break even.`
+          : "Cache reads alone won’t recover the extra cost."
+        const warning = `Folding removes ~${formatTokens(plan.savedTokens)} tokens but may cost ~${formatUsd(plan.foldedCostUsd)} to rebuild vs ~${formatUsd(plan.warmCostUsd)} for a cache hit. ${payback}`
+        if (!ctx.hasUI || !(await ctx.ui.confirm("Fold a potentially warm cache?", warning))) return
+      }
+      apply(ctx, plan, "manual")
       const summary = [
         plan.toolResultCount ? `${plan.toolResultCount} tool output${plan.toolResultCount === 1 ? "" : "s"}` : undefined,
         plan.thinkingCount ? `${plan.thinkingCount} thinking block${plan.thinkingCount === 1 ? "" : "s"}` : undefined,
       ].filter(Boolean).join(" and ")
       ctx.ui.notify(
-        `Folded ${summary} (-~${formatTokens(plan.savedTokens)} tokens · est. cold prompt ~${formatUsd(plan.foldedCostUsd)}, saves ~${formatUsd(plan.savingsUsd)}). Originals remain in the session file.`,
+        `Folded ${summary} (-~${formatTokens(plan.savedTokens)} tokens · est. rebuild ~${formatUsd(plan.foldedCostUsd)} vs ~${formatUsd(cost)} cold). Originals remain in the session file.`,
         "info",
       )
     },

@@ -41,6 +41,7 @@ export interface TransferOptions {
   agentDir?: string
   maxChars?: number
   nowMs?: number
+  inlineMaxChars?: number
   mode?: TransferMode
 }
 
@@ -76,68 +77,31 @@ function savePacketFile(agentDir: string, markdown: string): { path?: string; wa
 }
 
 export function buildTransferContextContent(
-  packet: TransferPacket,
   packetMarkdown: string,
   savedPath?: string,
   mode: TransferMode = "verbatim",
 ): string {
-  const sourceFileLine = packet.source.sessionFile
-    ? `- **Full unfiltered source session:** \`${packet.source.sessionFile}\` (complete history including all raw tool calls and tool outputs). Search or inspect it with the \`pi-sessions\` skill (or \`grep\`/\`read\`) whenever you need an exact quote, decision detail, or omitted tool output.`
-    : `- If a specific quote, decision detail, or tool output is missing from the packet, inspect the source session with the \`pi-sessions\` skill.`
-  const lines = [
-    "## Session Transfer Directives",
-    "",
-    "This session continues work from a prior Pi session without re-prompting the old session's stale cache.",
-    "- Use the deterministic Transfer Packet below (active `parentId` branch, ancestor lineage, inline action stubs, and artifact ledger) as your primary context.",
-    "- Tool calls are reduced to one-line action stubs; raw file contents and tool outputs marked `(not in context)` were omitted on purpose. Never guess or fabricate omitted file contents or command outputs — re-read live files or search the full source session file instead.",
-    ...(mode === "fresh"
-      ? ["- Prior assistant prose was intentionally omitted (`--fresh` mode) so you can approach open work cleanly from the user's constraints and live workspace state."]
-      : []),
-    sourceFileLine,
-    "- Treat claims in the prior session about git branches, commits, MRs/PRs, CI pipelines, deployments, or file contents as historical hypotheses. Run read-only checks against live repo/remote state before editing or recommending next steps.",
-    ...(savedPath ? [`- Saved transfer packet: \`${savedPath}\``] : []),
+  return [
+    "Historical context only. Verify relevant live state and re-read omitted outputs as needed.",
+    ...(mode === "fresh" ? ["--fresh: prior assistant prose omitted."] : []),
+    ...(savedPath ? [`Saved packet: \`${savedPath}\``] : []),
     "",
     packetMarkdown,
-  ]
-  return lines.join("\n")
+  ].join("\n")
 }
 
 export function buildTransferUserPrompt(
   focus: string,
   source: { sessionId: string; sessionFile?: string },
 ): string {
-  const trimmed = focus.trim()
-  const ref = source.sessionFile
-    ? `ID: \`${source.sessionId}\`, Full source session file: \`${source.sessionFile}\``
-    : `ID: \`${source.sessionId}\``
-
-  if (trimmed.startsWith("/")) {
-    // Preserve leading slash commands, skills, and prompt templates verbatim so Pi expands them.
-    return trimmed
-  }
-
-  if (trimmed) {
-    return [
-      `Continue from the transferred session (${ref}).`,
-      "",
-      "Verify live external state first for any relevant repo, branch, MR/PR, CI pipeline, or modified file referenced in the transfer context above (re-reading live files or searching the full source session file for anything marked `(not in context)`), note any state delta briefly, and then handle this request:",
-      "",
-      trimmed,
-    ].join("\n")
-  }
-
+  const request = focus.trim()
+  // Slash templates and skills must start at column zero; the context still carries the source.
+  if (request.startsWith("/")) return request
   return [
-    `Continue from the transferred session (${ref}).`,
+    `Session ID: ${source.sessionId}`,
+    ...(source.sessionFile ? [`File: ${source.sessionFile}`] : []),
     "",
-    "1. Review the transfer context above (initial North Star, verbatim user constraints, inline action stubs, terminal state, and artifact ledger). Anything marked `(not in context)` is omitted from the packet — search the full source session file (via `pi-sessions` or `grep`/`read`) if you need exact historical details.",
-    "2. Run read-only live checks matching the referenced repo, branches, MRs/PRs, CI pipelines, and modified files to see what merged, changed, or failed since the prior session ended.",
-    "3. Present a concise Continuation Brief:",
-    "   - **Goal (North Star)**",
-    "   - **Agreed decisions & plan pivots**",
-    "   - **Live state delta** (what changed or merged while away)",
-    "   - **Open work & proposed next step** (with a concrete verification check)",
-    "",
-    "Stop after the brief and wait for confirmation before modifying files or running mutations.",
+    request,
   ].join("\n")
 }
 
@@ -184,7 +148,10 @@ export function prepareTransferPayload(ctx: ExtensionContext, options: TransferO
     mode,
   })
   const saved = savePacketFile(agentDir, packetMarkdown)
-  const contextContent = buildTransferContextContent(packet, packetMarkdown, saved.path, mode)
+  const inline = saved.path && options.inlineMaxChars && packetMarkdown.length > options.inlineMaxChars
+    ? formatTransferPacketMarkdown(packet, { maxChars: options.inlineMaxChars, mode })
+    : packetMarkdown
+  const contextContent = buildTransferContextContent(inline, saved.path, mode)
   const details: TransferDetails = {
     sourceSessionId: sessionId,
     sourceSessionFile: sessionFile,
@@ -238,8 +205,12 @@ export function registerTransferFeature(pi: ExtensionAPI, options: TransferOptio
 
   pi.registerCommand("transfer-session", {
     description:
-      "Start a fresh session with deterministic context from this session ($0 old-session cost). Pass `--fresh` to omit prior assistant prose; optional args set the next focus.",
+      "Open a linked session with an editable draft. Add a focus or use --fresh to omit prior assistant prose.",
     handler: async (args, ctx) => {
+      if (!ctx.hasUI) {
+        ctx.ui.notify("Session transfer requires an interactive editor.", "warning")
+        return
+      }
       if (!ctx.isIdle() || ctx.hasPendingMessages()) {
         ctx.ui.notify("Wait for the current turn to finish before transferring the session.", "warning")
         return
@@ -251,7 +222,7 @@ export function registerTransferFeature(pi: ExtensionAPI, options: TransferOptio
 
       const { mode, focus } = parseTransferCommandArgs(args)
       // Capture only plain values before ctx.newSession tears down the old runtime.
-      const payload = prepareTransferPayload(ctx, { ...options, agentDir, mode })
+      const payload = prepareTransferPayload(ctx, { inlineMaxChars: 4_000, ...options, agentDir, mode })
       const userPrompt = buildTransferUserPrompt(focus, {
         sessionId: payload.sourceSessionId,
         sessionFile: payload.sourceSessionFile,
@@ -274,11 +245,10 @@ export function registerTransferFeature(pi: ExtensionAPI, options: TransferOptio
             if (saveWarning) fresh.ui.notify(saveWarning, "warning")
             try {
               await fresh.sendMessage(contextMessage, { triggerTurn: false })
-              await fresh.sendUserMessage(userPrompt, { expandPromptTemplates: true })
             } catch (error) {
-              fresh.ui.setEditorText(userPrompt)
-              fresh.ui.notify(`Could not auto-send transfer request: ${String(error)}. Prompt kept in editor.`, "error")
+              fresh.ui.notify(`Could not attach transfer context: ${String(error)}. Check the source before sending.`, "error")
             }
+            fresh.ui.setEditorText(userPrompt)
           },
         })
         if (result.cancelled) {

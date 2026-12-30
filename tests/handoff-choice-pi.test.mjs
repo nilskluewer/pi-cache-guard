@@ -90,7 +90,7 @@ test("real Pi runtime replaces through command dispatch with a controlled offlin
   assert.ok(payload.includes(body.replaceAll("\n", "\\n")))
   assert.ok(payload.includes("Expanded template: Pending offline request"), "pending template must expand on the fresh command boundary")
   assert.equal(payload.includes("OLD HISTORY MUST NOT FOLLOW"), false)
-  assert.equal(payload.includes("/cache-guard-resume"), false)
+  assert.equal(payload.includes("/cache-guard --choice"), false)
   assert.ok(requests[0].some((m) => m.role === "user" && m.content.some((c) => c.type === "image")))
   assert.equal(runtime.session.sessionManager.getHeader().parentSession, parent)
   assert.ok(readFileSync(parent, "utf8").includes("OLD HISTORY MUST NOT FOLLOW"))

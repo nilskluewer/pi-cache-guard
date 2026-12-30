@@ -18,6 +18,8 @@ import { FOLD_ENTRY_TYPE } from "../extensions/conversation-fold.ts"
 
 async function createFoldRuntime(t, {
   pick = () => undefined,
+  confirm = () => false,
+  cacheReadPrice = 0.5,
   compaction = { enabled: false },
   contextWindow = 200_000,
   initialTotalTokens = 120_000,
@@ -71,7 +73,7 @@ async function createFoldRuntime(t, {
         contextWindow,
         maxTokens: 1000,
         promptCache: { short: 300, long: 300 },
-        cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+        cost: { input: 5, output: 25, cacheRead: cacheReadPrice, cacheWrite: 6.25 },
       },
     ],
     streamSimple: (model, context) => {
@@ -108,6 +110,10 @@ async function createFoldRuntime(t, {
   const manager = SessionManager.create(cwd, join(root, "sessions"))
   const rawBigBody = "ORIGINAL_SECRET_LINE_MARKER_42 ".repeat(1500) // ~12k tokens
 
+  const emptyUsage = {
+    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  }
   // Turn 1 (old — eligible for folding)
   manager.appendMessage({ role: "user", content: "Inspect legacy module", timestamp: 1 })
   manager.appendMessage({
@@ -116,6 +122,7 @@ async function createFoldRuntime(t, {
     api: model.api,
     model: model.id,
     timestamp: 2,
+    usage: emptyUsage,
     content: [{ type: "toolCall", id: "tc_old", name: "read", arguments: { path: "src/legacy.ts" } }],
     stopReason: "toolUse",
   })
@@ -133,6 +140,7 @@ async function createFoldRuntime(t, {
     api: model.api,
     model: model.id,
     timestamp: 4,
+    usage: emptyUsage,
     content: [{ type: "text", text: "Inspected legacy.ts." }],
     stopReason: "stop",
   })
@@ -145,6 +153,7 @@ async function createFoldRuntime(t, {
     api: model.api,
     model: model.id,
     timestamp: 6,
+    usage: emptyUsage,
     content: [{ type: "toolCall", id: "tc_recent", name: "read", arguments: { path: "src/recent.ts" } }],
     stopReason: "toolUse",
   })
@@ -162,6 +171,7 @@ async function createFoldRuntime(t, {
     api: model.api,
     model: model.id,
     timestamp: 8,
+    usage: emptyUsage,
     content: [{ type: "text", text: "Checked recent.ts." }],
     stopReason: "stop",
   })
@@ -218,6 +228,7 @@ async function createFoldRuntime(t, {
         dialogs.push({ title, choices: [...choices] })
         return pick(choices)
       },
+      confirm: async (title, warning) => confirm(title, warning),
       setEditorText: () => {},
       getEditorText: () => "",
       notify: (text, level) => notes.push({ text, level }),
@@ -258,6 +269,7 @@ test("cold-cache dialog offers Fold conversation with savings, sends folded pref
   const jsonl = readFileSync(h.sessionFile, "utf8")
   assert.ok(jsonl.includes("ORIGINAL_SECRET_LINE_MARKER_42"), "raw tool output stays preserved in JSONL")
   assert.ok(jsonl.includes(FOLD_ENTRY_TYPE), "fold custom entry persisted to JSONL")
+  assert.equal(h.manager.getBranch().find(e => e.customType === FOLD_ENTRY_TYPE).data.source, "dialog")
 
   // Follow-up warm turn must reuse the exact byte-identical placeholder (preserving the newly written prompt cache).
   await h.runtime.session.prompt("Follow-up on warm cache")
@@ -273,6 +285,7 @@ test("/fold-conversation command folds older tool outputs manually and reports w
   assert.deepEqual(h.errors, [])
   assert.equal(h.requests.length, 0)
   assert.ok(h.notes.some((n) => n.text.includes("Folded 1 tool output")))
+  assert.equal(h.manager.getBranch().find(e => e.customType === FOLD_ENTRY_TYPE).data.source, "manual")
 
   await h.runtime.session.prompt("/fold-conversation")
   assert.ok(h.notes.some((n) => n.text.includes("Nothing substantial to fold")))
@@ -348,3 +361,44 @@ test("auto-fold does nothing below compaction threshold and respects /cache-guar
   await h.runtime.session.prompt("/cache-guard autofold off")
   assert.ok(h.notes.some((n) => n.text.includes("Auto-fold before compaction: off")))
 })
+
+test("manual folding asks before breaking a warm prefix and cancel leaves the session untouched", async t => {
+  let warning
+  const h = await createFoldRuntime(t, {
+    initialTimestamp: Date.now(),
+    confirm: (_title, message) => { warning = message; return false },
+  })
+  await h.runtime.session.prompt("/fold-conversation")
+  assert.deepEqual(h.errors, [])
+  assert.match(warning, /subsequent cache hits to break even/)
+  assert.equal(h.manager.getBranch().some(e => e.customType === FOLD_ENTRY_TYPE), false)
+  assert.equal(h.requests.length, 0)
+})
+
+test("cold dialog skips folds that save less than 5% of a large prompt", async t => {
+  const h = await createFoldRuntime(t, { initialTotalTokens: 300_000, contextWindow: 400_000 })
+  await h.runtime.session.prompt("Continue")
+  assert.deepEqual(h.errors, [])
+  assert.ok(!h.dialogs[0].choices.some(c => c.startsWith("Fold conversation")))
+})
+
+for (const [reason, cacheReadPrice, responseTotalTokens] of [
+  ["rebuild needs too many hits", 0.25, 25_000],
+  ["too little headroom after folding", 2, 31_000],
+]) {
+  test("skip auto-fold when " + reason, async t => {
+    const h = await createFoldRuntime(t, {
+      compaction: { enabled: true, reserveTokens: 15_000, keepRecentTokens: 4_000 },
+      contextWindow: 35_000,
+      initialTotalTokens: 15_000,
+      initialTimestamp: Date.now(),
+      cacheReadPrice,
+      responseTotalTokens,
+      cacheGuardSettings: { budgetUsd: 10, placement: "off", autoFold: true },
+    })
+    await h.runtime.session.prompt("Cross the threshold")
+    assert.deepEqual(h.errors, [])
+    assert.ok(h.manager.getBranch().some(e => e.type === "compaction"))
+    assert.ok(!h.manager.getBranch().some(e => e.type === "context_edit" || e.customType === FOLD_ENTRY_TYPE))
+  })
+}
