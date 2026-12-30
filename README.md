@@ -1,5 +1,8 @@
 # @nilskluewer/pi-cache-guard
 
+[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-cache-guard?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-cache-guard)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+
 Track estimated prompt cache expiry and get cache-miss cost warnings in the Pi coding agent. The countdown starts from Pi's declared cache lifetime, with API-reported hits and misses tracked separately. If the provider doesn't declare a lifetime for the active retention tier, the extension uses route-specific estimates.
 
 ![Pi Cache Guard countdown timer with progress bar](./assets/cache-guard-preview.png)
