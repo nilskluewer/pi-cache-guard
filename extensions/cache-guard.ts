@@ -146,7 +146,7 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
   const handoff = createHandoffService(pi, { ...options.handoff, agentDir })
   const chooser = createHandoffChooser(pi, handoff, agentDir)
   const transfer = registerTransferFeature(pi, { agentDir })
-  let autoFold = loadSettings(settingsPath).autoFold ?? true
+  let autoFold = loadSettings(settingsPath).autoFold ?? false
   const folder = registerConversationFold(pi, {
     onApplied: () => learner.reset(),
     isAutoFoldEnabled: () => autoFold,
@@ -626,8 +626,8 @@ export default function cacheGuardExtension(pi: ExtensionAPI, options: { handoff
           if (/^autofold\s+\S+\s/.test(prefix.trimStart())) return null
           const typed = (second ?? "").toLowerCase()
           const items = [
-            { value: "autofold on", label: "on", description: "automatically fold older tool outputs before Pi auto-compaction (default)" },
-            { value: "autofold off", label: "off", description: "disable automatic folding before compaction" },
+            { value: "autofold on", label: "on", description: "automatically fold older tool outputs before Pi auto-compaction" },
+            { value: "autofold off", label: "off", description: "disable automatic folding before compaction (default)" },
           ].filter((item) => item.label.startsWith(typed))
           return items.length ? items : null
         }

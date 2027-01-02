@@ -364,5 +364,5 @@ test("dialog offers and automation settings toggle independently in the same tre
   assert.deepEqual(h.saved(), { ...initial, showFoldOption: false })
   await h.prompt("/cache-guard autofold")
   await h.prompt("/cache-guard transfer")
-  assert.deepEqual(h.saved(), { ...initial, showFoldOption: false, autoFold: false, showTransferOption: false })
+  assert.deepEqual(h.saved(), { ...initial, showFoldOption: false, autoFold: true, showTransferOption: false })
 })

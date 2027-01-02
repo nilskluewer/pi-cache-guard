@@ -259,7 +259,7 @@ When the prompt cache has expired and older tool outputs or thinking blocks can 
 - **Protects recent work & diagnostics:** keeps the last 2 user turns (or last 4 tool results in long single-turn sessions) and all error tool outputs (`isError: true`) intact.
 - **Cache-preserving after the fold:** the exact placeholder map is frozen in a `cache-guard.fold` session entry so subsequent turns send a byte-identical prefix that can reuse the new cache.
 - **Manual trigger:** run `/fold-conversation` outside the cold-cache dialog. If the cache may still be warm and rebuilding costs extra, review the estimated number of subsequent cache hits needed to recover that cost before confirming.
-- **Auto-fold:** at Pi’s compaction threshold, require at least 10% headroom below the threshold after folding and an estimated payback within 16 subsequent hits. Otherwise let Pi compact normally. This conservative estimate assumes a full rewrite and compares it with keeping the warm prefix, not with the cost of compaction. Disable with `/cache-guard autofold off`.
+- **Auto-fold (off by default):** enable with `/cache-guard autofold on`. At Pi’s compaction threshold, require at least 10% headroom below the threshold after folding and an estimated payback within 16 subsequent hits. Otherwise let Pi compact normally. This conservative estimate assumes a full rewrite and compares it with keeping the warm prefix, not with the cost of compaction.
 - **Customize dialog options & compare variants:** run `/cache-guard variants` (or pick `Variants` under **History & help** in `/cache-guard`) to compare Continue, Fold, Transfer (Verbatim), Transfer `--fresh`, and Saved Handoff side-by-side. Toggle which choices appear in the cold-cache dialog via `/cache-guard` or `/cache-guard fold on|off`, `/cache-guard transfer on|off`, and `/cache-guard handoff on|off|show|hide`.
 
 ## Continue with a saved handoff
@@ -328,7 +328,7 @@ See [PATCH_NOTES.md](./PATCH_NOTES.md) for the full release history.
 
 ### `0.8.0` (2026-12-30)
 
-- **Added**: Cost-aware `/fold-conversation` and automatic folding before compaction. Auto-fold is on by default; disable with `/cache-guard autofold off`.
+- **Added**: Cost-aware `/fold-conversation` and automatic folding before compaction. Auto-fold was enabled by default in 0.8.0.
 - **Changed**: `/transfer-session` opens an editable draft instead of sending immediately. `/cache-guard` groups all settings in one expanded tree.
 
 ### `0.7.1` (2026-12-22)
