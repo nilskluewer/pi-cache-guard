@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.1] - 2027-01-02
+
 - Auto-fold before compaction is now off by default. Enable with `/cache-guard autofold on`. Saved preferences and manual folding are unchanged.
 
 ## [0.8.0] - 2026-12-30

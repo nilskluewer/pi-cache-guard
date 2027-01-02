@@ -326,6 +326,10 @@ Thanks to [@paulrohde675](https://github.com/paulrohde675) for contributing to t
 
 See [PATCH_NOTES.md](./PATCH_NOTES.md) for the full release history.
 
+### `0.8.1` (2027-01-02)
+
+- Auto-fold is now off by default. Enable it with `/cache-guard autofold on`. Saved preferences and manual folding are unchanged.
+
 ### `0.8.0` (2026-12-30)
 
 - **Added**: Cost-aware `/fold-conversation` and automatic folding before compaction. Auto-fold was enabled by default in 0.8.0.
